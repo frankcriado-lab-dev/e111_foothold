@@ -16,7 +16,7 @@ Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fo
 |---|---|---|---|---|
 | T0 | — | git baseline (`git init`, user-chosen) | inline | 705ffa1 (main) |
 | T1 | S2-S4 | Slice 1: `RedFogOfWar` config, `RedPicture` pure core, persistence block, LuaJIT tests | inline | fd42f9d (native assess: medium, review not due) |
-| T2 | S1-S2 | Slice 2: sensor ingest, consolidate hook, F10 debug markers (`debugMarkers`) | | |
+| T2 | S1-S2 | Slice 2: sensor ingest, consolidate hook, F10 debug markers (`debugMarkers`) | inline | a1a41e0 (native assess: medium, review not due) |
 | T3 | S1-S2 | Slice 3: C1/C5 + RedReactive swaps (`detectedPlayers`) | | |
 | T4 | S1-S2 | Slice 4a: C2/C3 swaps (`detectedSams`) | | |
 | T5 | S1-S2 | Slice 4b: C4 swap + direct `.built`/`.upgrades` reads (`detectedStrength`) | | |
