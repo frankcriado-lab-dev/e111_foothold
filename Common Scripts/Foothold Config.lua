@@ -437,6 +437,35 @@ GlobalSettings.directorAirCombatIntelligenceEnabled = true
 
 RedReactiveDifficulty   = "medium" -- RED reactive counterpressure difficulty.
 
+-- RED_FOG_OF_WAR_CONFIG_BEGIN
+-- Red fog of war (experimental). The RED Director decides on what its sensors detected and still
+-- remember instead of perfect knowledge. Each feature has its own switch and every switch is off by
+-- default: with enabled = false (or this table removed) the mission behaves exactly as before.
+-- Features take effect only when enabled = true AND their own switch is true.
+RedFogOfWar = {
+    enabled = false,           -- master switch; false = original behavior
+    detectedPlayers = false,   -- RED pressure and CAP decisions use detected players only
+    detectedSams = false,      -- SAM presence/threat uses detection, memory and priors
+    detectedStrength = false,  -- target readiness uses detection, memory and priors
+    blurAienShooter = false,   -- AIEN shooter position is approximate
+    blurKillEvidence = false,  -- BLUE kill positions are approximate
+    debugMarkers = false,      -- F10 markers of the RED picture (admin/debug, no behavior change)
+    externalExport = false,    -- reserved: write the RED picture to Saves (future)
+    externalImport = false,    -- reserved: read tuning adjustments from Saves (future)
+    -- tuning
+    sensorsPerStep = 8,        -- sensors polled per step (CPU bound)
+    stepSec = 1,               -- seconds between sensor steps
+    halfLifeSec = { air = 120, ground = 900, sam = 3600 }, -- memory half-life per contact kind
+    dropBelow = 0.05,          -- forget a contact below this confidence
+    samKnownThreshold = 0.3,   -- a remembered radar counts as known above this confidence
+    samPrior = { airbase = 0.6, default = 0.3 }, -- chance an unseen zone is assumed SAM-defended
+    samPriorRange = 25000,     -- metres, assumed threat range of an unseen zone
+    readinessPrior = 0.6,      -- assumed readiness when no zone has been observed
+    shooterErrorDetectedM = 300,
+    shooterErrorUndetectedM = 2000,
+}
+-- RED_FOG_OF_WAR_CONFIG_END
+
 
 
 -- ============================================================================

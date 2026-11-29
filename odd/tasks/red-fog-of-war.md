@@ -1,0 +1,34 @@
+# Red Fog of War (RedPicture)
+
+The RED Director decides on detected and remembered information instead of ground truth.
+Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fog-of-war`.
+
+## Specs
+
+- **S1** Realism goal (user, verbatim): "La ide u objetivo es aplicar mayor realismo a la misión en tiempo real. [...] No es necesario microgestionar cada acción de la IA simplemente asegurarse de que las parametrización o configuración es acorde en funcióna la situación del escenario en ese momento." Priority chosen: fog of war.
+- **S2** Switches (user, verbatim): "Cada feature o cada cambio ha de poder activarse o quedar todo igual para que cuando se pase a producción el usuario tenga posibilidad de dejarla originalmente por defecto o utilizar cada actualización que vayamos implementando." Every switch defaults to `false`; with all switches off, behavior is identical to the original mission.
+- **S3** Testing outside DCS (user, verbatim): "Mira si hay forma de probar los LUA fuera de DCS." then "1. instalalo 2. haz lo que creas mejor, ten en cuenta que es windows." Interpreter: LuaJIT 2.1 (Lua 5.1 dialect, as DCS), installed with winget `DEVCOM.LuaJIT`.
+- **S4** Placement and values (user, verbatim): "dentro del zoneCommanderv2.lua. De momento dejemos esos valores como aceptables." Code lives in `Common Scripts/zoneCommanderv2.lua`; design §5 defaults are accepted.
+
+## Tasks
+
+| ID | Specs | Content | Route | Commit |
+|---|---|---|---|---|
+| T0 | — | git baseline (`git init`, user-chosen) | inline | 705ffa1 (main) |
+| T1 | S2-S4 | Slice 1: `RedFogOfWar` config, `RedPicture` pure core, persistence block, LuaJIT tests | inline | |
+| T2 | S1-S2 | Slice 2: sensor ingest, consolidate hook, F10 debug markers (`debugMarkers`) | | |
+| T3 | S1-S2 | Slice 3: C1/C5 + RedReactive swaps (`detectedPlayers`) | | |
+| T4 | S1-S2 | Slice 4a: C2/C3 swaps (`detectedSams`) | | |
+| T5 | S1-S2 | Slice 4b: C4 swap + direct `.built`/`.upgrades` reads (`detectedStrength`) | | |
+| T6 | S1-S2 | Slice 5: position blur (`blurAienShooter`, `blurKillEvidence`) | | |
+| T7 | S1-S2 | Slice 6 (phase B): external export/import | | |
+
+## Log
+
+- **L1** (2026-11-29, original request) "La ide u objetivo es aplicar mayor realismo a la misión en tiempo real. Eso se podría conseguir si se analizara la imagen del tablero o escenario en tiempo real (no se si es una comunicación API con DCS) y toda la parametrización personalizada pudiese fructuar en función a esa imagen. No es necesario microgestionar cada acción de la IA simplemente asegurarse de que las parametrización o configuración es acorde en funcióna la situación del escenario en ese momento."
+- **L2** User chose fog of war as the realism priority; in-mission Lua first, external brain later.
+- **L3** User: "1. Cada feature o cada cambio ha de poder activarse o quedar todo igual [...] 2. Mira si hay forma de probar los LUA fuera de DCS."
+- **L4** User: "1. instalalo 2. haz lo que creas mejor, ten en cuenta que es windows. 3. dentro del zoneCommanderv2.lua. De momento dejemos esos valores como aceptables."
+- **L5** The folder was not a git repo; the user chose `git init` + baseline commit + feature branch. LuaJIT 2.1 installed (`%LOCALAPPDATA%\Programs\LuaJIT\bin\luajit.exe`). Bash/WSL is unavailable here: use PowerShell.
+- **L7** T1 evidence: RED 16/16 failing before code; GREEN `luajit tests/red_picture_test.lua` 16 passed, 0 failed; `loadfile` compiles zoneCommanderv2.lua and both configs. Core block between `-- RED_PICTURE_CORE_BEGIN/END`; config between `-- RED_FOG_OF_WAR_CONFIG_BEGIN/END`; Director gate `Director:_redPictureActive()`; save key `redPicture` written only when active and a picture exists. Not verifiable outside DCS: the Director export/restore wiring (needs an in-game save/reload with `enabled = true`).
+- **L6** Slice 1 decision: `RedFogOfWar` is NOT added to `FootholdConfigTrackedTableNames`, so older external configs do not get an "outdated" warning; the internal default (all false) applies. Saved times are stored as ages, because mission time restarts on reload.

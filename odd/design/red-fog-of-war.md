@@ -1,6 +1,8 @@
 # Red Fog of War (RedPicture) — Design
 
-Status: **draft, design only — no code written**. Scope: RED Director in PvE.
+Status: **slice 1 implemented** (config, pure core, persistence, tests); slices 2-6 pending.
+Scope: RED Director in PvE. Tracking: `odd/tasks/red-fog-of-war.md`.
+Tests: `luajit tests/red_picture_test.lua` from the repository root (LuaJIT 2.1 = Lua 5.1 dialect).
 All line references are to `Common Scripts/zoneCommanderv2.lua` (ZC) unless noted, at the
 6.5.6 snapshot analysed on this branch. Items marked *(unverified)* still need a read.
 

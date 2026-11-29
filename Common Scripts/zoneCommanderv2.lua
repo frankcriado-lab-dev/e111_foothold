@@ -71837,6 +71837,300 @@ return false
 
 end
 
+-- RED_PICTURE_CORE_BEGIN
+-- Red fog of war: the RED Director's picture of what its sensors detected and still remember.
+-- Design: odd/design/red-fog-of-war.md. Pure core: no DCS API calls; callers pass mission time `now`.
+-- Every switch in RedFogOfWar defaults to false. With the table absent or disabled, nothing changes.
+RedPicture = {}
+do
+	local DEFAULTS = {
+		enabled = false,
+		detectedPlayers = false,
+		detectedSams = false,
+		detectedStrength = false,
+		blurAienShooter = false,
+		blurKillEvidence = false,
+		debugMarkers = false,
+		externalExport = false,
+		externalImport = false,
+		sensorsPerStep = 8,
+		stepSec = 1,
+		halfLifeSec = { air = 120, ground = 900, sam = 3600 },
+		dropBelow = 0.05,
+		samKnownThreshold = 0.3,
+		samPrior = { airbase = 0.6, default = 0.3 },
+		samPriorRange = 25000,
+		readinessPrior = 0.6,
+		shooterErrorDetectedM = 300,
+		shooterErrorUndetectedM = 2000,
+	}
+	RedPicture.DEFAULTS = DEFAULTS
+	local CATEGORIES = { air = true, ground = true, sam = true }
+
+	local function validValue(value, default)
+		if type(value) ~= type(default) then return false end
+		if type(default) == 'number' then return value > 0 end
+		return true
+	end
+
+	-- Returns the configured value of `key`, falling back to the default for a missing or invalid value.
+	function RedPicture.config(key)
+		local default = DEFAULTS[key]
+		local cfg = type(RedFogOfWar) == 'table' and RedFogOfWar or nil
+		local value = cfg and cfg[key]
+		if type(default) == 'table' then
+			local merged = {}
+			for k, v in pairs(default) do
+				local override = type(value) == 'table' and value[k] or nil
+				merged[k] = validValue(override, v) and override or v
+			end
+			return merged
+		end
+		if validValue(value, default) then return value end
+		return default
+	end
+
+	-- True only when RedFogOfWar is a table, `enabled == true` and, if given, `RedFogOfWar[switch] == true`.
+	function RedPicture.isEnabled(switch)
+		if type(RedFogOfWar) ~= 'table' or RedFogOfWar.enabled ~= true then return false end
+		if switch == nil then return true end
+		return RedFogOfWar[switch] == true
+	end
+
+	function RedPicture.new()
+		return { tracks = {}, zoneIntel = {}, samAssumptions = {} }
+	end
+
+	-- obs = { id, category = 'air'|'ground'|'sam', pos = {x, z}, typeName?, isPlayer?, sourceKind?, object? }
+	function RedPicture.observe(pic, obs, now)
+		if type(pic) ~= 'table' or type(obs) ~= 'table' or type(now) ~= 'number' then return nil end
+		local id = obs.id
+		if type(id) ~= 'number' and type(id) ~= 'string' then return nil end
+		if not CATEGORIES[obs.category] then return nil end
+		local pos = obs.pos
+		if type(pos) ~= 'table' or type(pos.x) ~= 'number' or type(pos.z) ~= 'number' then return nil end
+		local track = pic.tracks[id]
+		if not track then
+			track = { id = id, firstSeen = now }
+			pic.tracks[id] = track
+		end
+		track.category = obs.category
+		if type(obs.typeName) == 'string' then track.typeName = obs.typeName end
+		if type(obs.sourceKind) == 'string' then track.sourceKind = obs.sourceKind end
+		if obs.object ~= nil then track.object = obs.object end
+		track.x, track.z = pos.x, pos.z
+		track.isPlayer = obs.isPlayer == true
+		track.lastSeen = now
+		return track
+	end
+
+	-- conf = 0.5 ^ (age / halfLife[category]); pass `halfLife` to avoid rebuilding the config table.
+	function RedPicture.confidence(track, now, halfLife)
+		halfLife = halfLife or RedPicture.config('halfLifeSec')
+		local age = math.max(0, now - track.lastSeen)
+		return 0.5 ^ (age / halfLife[track.category])
+	end
+
+	-- Drops tracks whose confidence fell below dropBelow. Returns how many were dropped.
+	function RedPicture.decay(pic, now)
+		local halfLife = RedPicture.config('halfLifeSec')
+		local dropBelow = RedPicture.config('dropBelow')
+		local dropped = 0
+		for id, track in pairs(pic.tracks) do
+			if RedPicture.confidence(track, now, halfLife) < dropBelow then
+				pic.tracks[id] = nil
+				dropped = dropped + 1
+			end
+		end
+		return dropped
+	end
+
+	-- zones = { { name, x, z, radius }, ... }. A zone with nothing seen now keeps its remembered intel.
+	function RedPicture.rollupZones(pic, zones, now)
+		local halfLife = RedPicture.config('halfLifeSec')
+		local dropBelow = RedPicture.config('dropBelow')
+		for _, zone in ipairs(zones or {}) do
+			if type(zone) == 'table' and type(zone.name) == 'string' and type(zone.x) == 'number'
+				and type(zone.z) == 'number' and type(zone.radius) == 'number' then
+				local r2 = zone.radius * zone.radius
+				local groundCount, radars, lastSeen = 0, {}, nil
+				for _, track in pairs(pic.tracks) do
+					if track.category ~= 'air' and RedPicture.confidence(track, now, halfLife) >= dropBelow then
+						local dx, dz = track.x - zone.x, track.z - zone.z
+						if dx * dx + dz * dz <= r2 then
+							if track.category == 'sam' then
+								radars[#radars + 1] = { id = track.id, typeName = track.typeName,
+									x = track.x, z = track.z, lastSeen = track.lastSeen }
+							else
+								groundCount = groundCount + 1
+							end
+							if not lastSeen or track.lastSeen > lastSeen then lastSeen = track.lastSeen end
+						end
+					end
+				end
+				if lastSeen then
+					local intel = pic.zoneIntel[zone.name] or {}
+					pic.zoneIntel[zone.name] = intel
+					intel.everSeen = true
+					intel.lastSeen = lastSeen
+					intel.groundCount = groundCount
+					intel.radars = radars
+				end
+			end
+		end
+	end
+
+	-- 0 for a never-seen zone, else 0.5 ^ (age / halfLife.ground).
+	function RedPicture.zoneConfidence(pic, zoneName, now)
+		local intel = pic.zoneIntel[zoneName]
+		if not intel or type(intel.lastSeen) ~= 'number' then return 0 end
+		local halfLife = RedPicture.config('halfLifeSec')
+		return 0.5 ^ (math.max(0, now - intel.lastSeen) / halfLife.ground)
+	end
+
+	-- Remembered radars of a zone whose SAM confidence is still >= samKnownThreshold.
+	function RedPicture.knownRadars(pic, zoneName, now)
+		local known = {}
+		local intel = pic.zoneIntel[zoneName]
+		if not intel then return known end
+		local samHalfLife = RedPicture.config('halfLifeSec').sam
+		local threshold = RedPicture.config('samKnownThreshold')
+		for _, radar in ipairs(intel.radars or {}) do
+			if 0.5 ^ (math.max(0, now - radar.lastSeen) / samHalfLife) >= threshold then
+				known[#known + 1] = radar
+			end
+		end
+		return known
+	end
+
+	-- Unknown rule for SAM presence (design 3.5). Returns assumed, source ('known'|'observed-clear'|'prior').
+	-- The prior is rolled once per zone and kept for one SAM half-life, so the answer does not flicker.
+	function RedPicture.samAssumed(pic, zoneName, zoneKind, now, rng)
+		if #RedPicture.knownRadars(pic, zoneName, now) > 0 then return true, 'known' end
+		if RedPicture.zoneConfidence(pic, zoneName, now) >= RedPicture.config('samKnownThreshold') then
+			return false, 'observed-clear'
+		end
+		local assumption = pic.samAssumptions[zoneName]
+		if not assumption or now - assumption.decidedAt >= RedPicture.config('halfLifeSec').sam then
+			local priors = RedPicture.config('samPrior')
+			local probability = priors[zoneKind] or priors.default
+			local roll = (type(rng) == 'function' and rng or math.random)()
+			assumption = { assumed = roll < probability, decidedAt = now }
+			pic.samAssumptions[zoneName] = assumption
+		end
+		return assumption.assumed, 'prior'
+	end
+
+	-- Records an observed readiness (0..1) for a zone. Returns false for invalid input.
+	function RedPicture.setZoneReadiness(pic, zoneName, value, now)
+		if type(zoneName) ~= 'string' or type(value) ~= 'number' or type(now) ~= 'number' then return false end
+		local intel = pic.zoneIntel[zoneName]
+		if not intel then
+			intel = { everSeen = true, lastSeen = now, groundCount = 0, radars = {} }
+			pic.zoneIntel[zoneName] = intel
+		end
+		intel.observedReadiness = math.max(0, math.min(1, value))
+		return true
+	end
+
+	-- Mean observed readiness of seen zones, or readinessPrior when none has been observed.
+	function RedPicture.readinessPrior(pic)
+		local sum, count = 0, 0
+		for _, intel in pairs(pic.zoneIntel) do
+			if type(intel.observedReadiness) == 'number' then
+				sum = sum + intel.observedReadiness
+				count = count + 1
+			end
+		end
+		if count == 0 then return RedPicture.config('readinessPrior') end
+		return sum / count
+	end
+
+	-- conf * observed + (1 - conf) * prior; the prior alone for a zone never observed.
+	function RedPicture.blendReadiness(pic, zoneName, now)
+		local prior = RedPicture.readinessPrior(pic)
+		local intel = pic.zoneIntel[zoneName]
+		if not intel or type(intel.observedReadiness) ~= 'number' then return prior end
+		local conf = RedPicture.zoneConfidence(pic, zoneName, now)
+		return conf * intel.observedReadiness + (1 - conf) * prior
+	end
+
+	-- Saved times are ages, because mission time restarts on reload. Object references are not saved.
+	function RedPicture.export(pic, now)
+		local out = { version = 1, tracks = {}, zoneIntel = {}, samAssumptions = {} }
+		for _, track in pairs(pic.tracks) do
+			out.tracks[#out.tracks + 1] = {
+				id = track.id, category = track.category, typeName = track.typeName,
+				x = track.x, z = track.z, isPlayer = track.isPlayer, sourceKind = track.sourceKind,
+				ageSec = math.max(0, now - track.lastSeen),
+				firstAgeSec = math.max(0, now - track.firstSeen),
+			}
+		end
+		for name, intel in pairs(pic.zoneIntel) do
+			local radars = {}
+			for _, radar in ipairs(intel.radars or {}) do
+				radars[#radars + 1] = { id = radar.id, typeName = radar.typeName, x = radar.x, z = radar.z,
+					ageSec = math.max(0, now - radar.lastSeen) }
+			end
+			out.zoneIntel[name] = { ageSec = math.max(0, now - intel.lastSeen), groundCount = intel.groundCount,
+				observedReadiness = intel.observedReadiness, radars = radars }
+		end
+		for name, assumption in pairs(pic.samAssumptions) do
+			out.samAssumptions[name] = { assumed = assumption.assumed,
+				ageSec = math.max(0, now - assumption.decidedAt) }
+		end
+		return out
+	end
+
+	-- Rebuilds a picture from export(); missing or malformed entries are skipped, never fatal.
+	function RedPicture.import(data, now)
+		local pic = RedPicture.new()
+		if type(data) ~= 'table' then return pic end
+		local function num(v) return type(v) == 'number' and v or nil end
+		if type(data.tracks) == 'table' then
+			for _, t in ipairs(data.tracks) do
+				if type(t) == 'table' and (type(t.id) == 'number' or type(t.id) == 'string')
+					and CATEGORIES[t.category] and num(t.x) and num(t.z) and num(t.ageSec) then
+					pic.tracks[t.id] = {
+						id = t.id, category = t.category,
+						typeName = type(t.typeName) == 'string' and t.typeName or nil,
+						sourceKind = type(t.sourceKind) == 'string' and t.sourceKind or nil,
+						x = t.x, z = t.z, isPlayer = t.isPlayer == true,
+						lastSeen = now - t.ageSec,
+						firstSeen = now - (num(t.firstAgeSec) or t.ageSec),
+					}
+				end
+			end
+		end
+		if type(data.zoneIntel) == 'table' then
+			for name, z in pairs(data.zoneIntel) do
+				if type(name) == 'string' and type(z) == 'table' and num(z.ageSec) then
+					local radars = {}
+					for _, r in ipairs(type(z.radars) == 'table' and z.radars or {}) do
+						if type(r) == 'table' and num(r.x) and num(r.z) and num(r.ageSec) then
+							radars[#radars + 1] = { id = r.id, typeName = type(r.typeName) == 'string' and r.typeName or nil,
+								x = r.x, z = r.z, lastSeen = now - r.ageSec }
+						end
+					end
+					local readiness = num(z.observedReadiness)
+					pic.zoneIntel[name] = { everSeen = true, lastSeen = now - z.ageSec,
+						groundCount = num(z.groundCount) or 0, radars = radars,
+						observedReadiness = readiness and math.max(0, math.min(1, readiness)) or nil }
+				end
+			end
+		end
+		if type(data.samAssumptions) == 'table' then
+			for name, a in pairs(data.samAssumptions) do
+				if type(name) == 'string' and type(a) == 'table' and type(a.assumed) == 'boolean' and num(a.ageSec) then
+					pic.samAssumptions[name] = { assumed = a.assumed, decidedAt = now - a.ageSec }
+				end
+			end
+		end
+		return pic
+	end
+end
+-- RED_PICTURE_CORE_END
+
 	-- DIRECTOR_ENEMY_POSITION_RESPONSE_POLICY_BEGIN
 	local function directorEnemyPositionResponseZoneEligible(zoneObj)
 		return zoneObj
@@ -94151,7 +94445,17 @@ do
 				end
 			end
 		end
+		if self.redPicture and self:_redPictureActive() then
+			saved.redPicture = RedPicture.export(self.redPicture, now)
+		end
 		return saved
+	end
+
+	-- Red fog of war gate: RED Director, PvE only, RedFogOfWar.enabled == true. Off = original behavior.
+	function Director:_redPictureActive()
+		return self.side == coalition.side.RED
+			and GlobalSettings.pvpEnabled ~= true
+			and RedPicture.isEnabled()
 	end
 
 	function Director:_restoreBlueAreaCommitment(savedBlueCommitment, now)
@@ -94175,6 +94479,9 @@ do
 
 	function Director:_restorePersistence(saved, now)
 		if type(saved) ~= 'table' or saved.version ~= 1 or saved.side ~= self.side then return false end
+		if self:_redPictureActive() then
+			self.redPicture = RedPicture.import(saved.redPicture, now)
+		end
 		local pvpEnabled = GlobalSettings.pvpEnabled == true
 		local commanderIndex = self.battleCommander:_buildGroupCommanderIndex()
 		self.groundAttackPermits = {}
