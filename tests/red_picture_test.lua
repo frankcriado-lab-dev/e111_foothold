@@ -247,5 +247,146 @@ test('import of missing or malformed data yields an empty picture', function()
 	end
 end)
 
+-- Slice 2: sensor ingest helpers.
+test('ingestNeeded only when enabled and a consuming switch is on', function()
+	assert(freshCore(nil).ingestNeeded() == false)
+	assert(freshCore({ enabled = true }).ingestNeeded() == false)
+	assert(freshCore({ enabled = false, debugMarkers = true }).ingestNeeded() == false)
+	assert(freshCore({ enabled = true, blurAienShooter = true }).ingestNeeded() == false)
+	for _, key in ipairs({ 'debugMarkers', 'detectedPlayers', 'detectedSams', 'detectedStrength', 'blurKillEvidence' }) do
+		assert(freshCore({ enabled = true, [key] = true }).ingestNeeded() == true, key)
+	end
+end)
+
+test('categoryFor maps DCS unit categories and SAM radars', function()
+	local RP = freshCore(nil)
+	assert(RP.categoryFor(0, false) == 'air')   -- AIRPLANE
+	assert(RP.categoryFor(1, true) == 'air')    -- HELICOPTER
+	assert(RP.categoryFor(2, false) == 'ground') -- GROUND_UNIT
+	assert(RP.categoryFor(2, true) == 'sam')
+	assert(RP.categoryFor(3, false) == 'ground') -- SHIP
+	assert(RP.categoryFor(4, false) == nil)      -- STRUCTURE
+	assert(RP.categoryFor(nil, false) == nil)
+end)
+
+test('nextBatch walks the list round-robin in bounded steps', function()
+	local RP = freshCore(nil)
+	local list = { 'a', 'b', 'c', 'd', 'e' }
+	local batch, cursor, wrapped = RP.nextBatch(list, 0, 2)
+	assert(#batch == 2 and batch[1] == 'a' and batch[2] == 'b' and cursor == 2 and wrapped == false)
+	batch, cursor, wrapped = RP.nextBatch(list, cursor, 2)
+	assert(batch[1] == 'c' and batch[2] == 'd' and cursor == 4 and wrapped == false)
+	batch, cursor, wrapped = RP.nextBatch(list, cursor, 2)
+	assert(#batch == 1 and batch[1] == 'e' and cursor == 0 and wrapped == true)
+	batch, cursor, wrapped = RP.nextBatch({}, 0, 2)
+	assert(#batch == 0 and cursor == 0 and wrapped == true)
+end)
+
+-- Slice 2: Director wiring against minimal DCS stubs.
+local function unitStub(o)
+	o.isExist = function() return o.alive ~= false end
+	o.getCoalition = function() return o.coalition end
+	o.getDesc = function() return { category = o.unitCategory } end
+	o.hasAttribute = function(_, attr) return (o.attrs or {})[attr] == true end
+	o.getPlayerName = function() return o.player end
+	o.getPoint = function() return { x = o.x, y = 0, z = o.z } end
+	o.getTypeName = function() return o.typeName end
+	return o
+end
+
+local function directorWorld(config, pvp)
+	local RP, env = freshCore(config)
+	local scheduled, marks, removed = {}, {}, {}
+	local clock = 1000
+	local blueF16 = unitStub({ id_ = 11, coalition = 2, unitCategory = 0, typeName = 'F-16C', player = 'Viper', x = 100, z = 100 })
+	local blueSam = unitStub({ id_ = 12, coalition = 2, unitCategory = 2, typeName = 'Hawk sr', attrs = { ['SAM SR'] = true }, x = 10, z = 0 })
+	local redTank = unitStub({ id_ = 13, coalition = 1, unitCategory = 2, typeName = 'T-72', x = 0, z = 0 })
+	local deadTruck = unitStub({ id_ = 14, coalition = 2, unitCategory = 2, typeName = 'Truck', alive = false, x = 0, z = 0 })
+	local group = { isExist = function() return true end, getController = function()
+		return { getDetectedTargets = function()
+			return { { object = blueF16 }, { object = blueSam }, { object = redTank }, { object = deadTruck }, {} }
+		end }
+	end }
+	env.GlobalSettings = { pvpEnabled = pvp == true }
+	env.coalition = {
+		side = { NEUTRAL = 0, RED = 1, BLUE = 2 },
+		getGroups = function(side, category) return (side == 1 and category == 2) and { group } or {} end,
+	}
+	env.Group = { Category = { AIRPLANE = 0, HELICOPTER = 1, GROUND = 2, SHIP = 3 } }
+	env.timer = {
+		getTime = function() return clock end,
+		getAbsTime = function() return clock end,
+		scheduleFunction = function(fn, arg, t) scheduled[#scheduled + 1] = { fn = fn, arg = arg, t = t } end,
+	}
+	env.trigger = { action = {
+		markToAll = function(id, text) marks[#marks + 1] = { id = id, text = text } end,
+		removeMark = function(id) removed[#removed + 1] = id end,
+	} }
+	local blueZone = { zone = 'Alpha', side = 2, active = true, _cz = { point = { x = 0, z = 0 }, radius = 1000 } }
+	local redZone = { zone = 'Red', side = 1, active = true, _cz = { point = { x = 0, z = 0 }, radius = 1000 } }
+	env.CustomZone = { getByName = function() return nil end }
+	env.Director = {}
+	loadBlock(zcPath, '-- RED_PICTURE_DIRECTOR_BEGIN', '-- RED_PICTURE_DIRECTOR_END', env)
+	local director = setmetatable({
+		side = 1, config = { enabled = true }, battleCommander = { zones = { blueZone, redZone } },
+		_log = function() end,
+	}, { __index = env.Director })
+	return director, scheduled, marks, removed, RP
+end
+
+test('S2: with switches off the Director starts no ingest and keeps no picture', function()
+	for _, cfg in ipairs({ false, { enabled = false, debugMarkers = true, detectedPlayers = true }, { enabled = true } }) do
+		local director, scheduled = directorWorld(cfg or nil)
+		assert(director:_redPictureStartIngest() == false)
+		assert(#scheduled == 0 and director.redPicture == nil)
+	end
+end)
+
+test('ingest never starts for PvP or the BLUE Director', function()
+	local director, scheduled = directorWorld({ enabled = true, detectedPlayers = true }, true)
+	assert(director:_redPictureStartIngest() == false and #scheduled == 0)
+	director, scheduled = directorWorld({ enabled = true, detectedPlayers = true })
+	director.side = 2
+	assert(director:_redPictureStartIngest() == false and #scheduled == 0)
+end)
+
+test('ingest step observes live BLUE contacts only and reschedules', function()
+	local director, scheduled = directorWorld({ enabled = true, detectedPlayers = true })
+	assert(director:_redPictureStartIngest() == true and #scheduled == 1)
+	assert(director:_redPictureStartIngest() == false and #scheduled == 1) -- started once
+	local nextAt = scheduled[1].fn(scheduled[1].arg, 1001)
+	assert(nextAt == 1002)
+	local tracks = director.redPicture.tracks
+	assert(tracks[11] and tracks[11].category == 'air' and tracks[11].isPlayer == true)
+	assert(tracks[12] and tracks[12].category == 'sam')
+	assert(tracks[13] == nil and tracks[14] == nil)
+end)
+
+test('consolidate rolls up BLUE zones; markers only with debugMarkers', function()
+	local director, scheduled, marks = directorWorld({ enabled = true, detectedPlayers = true })
+	director:_redPictureStartIngest()
+	scheduled[1].fn(scheduled[1].arg, 1001)
+	director:_redPictureConsolidate(1000)
+	local intel = director.redPicture.zoneIntel
+	assert(intel.Alpha and #intel.Alpha.radars == 1 and intel.Red == nil)
+	assert(#marks == 0)
+
+	local d2, s2, marks2, removed2 = directorWorld({ enabled = true, debugMarkers = true })
+	d2:_redPictureStartIngest()
+	s2[1].fn(s2[1].arg, 1001)
+	d2:_redPictureConsolidate(1000)
+	assert(#marks2 == 2 and marks2[1].text:find('RED picture', 1, true))
+	d2:_redPictureConsolidate(1000)
+	assert(#removed2 == 2 and #marks2 == 4) -- previous markers removed before redraw
+end)
+
+test('ingest stops when the switches are turned off at runtime', function()
+	local director, scheduled = directorWorld({ enabled = true, detectedPlayers = true })
+	director:_redPictureStartIngest()
+	local env = getfenv(scheduled[1].fn)
+	env.RedFogOfWar.enabled = false
+	assert(scheduled[1].fn(scheduled[1].arg, 1001) == nil)
+end)
+
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

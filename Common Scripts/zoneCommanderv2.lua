@@ -71901,6 +71901,35 @@ do
 		return { tracks = {}, zoneIntel = {}, samAssumptions = {} }
 	end
 
+	-- Sensor ingest runs only when the master switch and at least one switch that reads the picture are on.
+	local INGEST_CONSUMERS = { 'debugMarkers', 'detectedPlayers', 'detectedSams', 'detectedStrength', 'blurKillEvidence' }
+	function RedPicture.ingestNeeded()
+		for _, switch in ipairs(INGEST_CONSUMERS) do
+			if RedPicture.isEnabled(switch) then return true end
+		end
+		return false
+	end
+
+	-- DCS Unit.Category: 0 AIRPLANE, 1 HELICOPTER, 2 GROUND_UNIT, 3 SHIP, 4 STRUCTURE.
+	function RedPicture.categoryFor(unitCategory, isSamRadar)
+		if unitCategory == 0 or unitCategory == 1 then return 'air' end
+		if unitCategory == 2 then return isSamRadar and 'sam' or 'ground' end
+		if unitCategory == 3 then return 'ground' end
+		return nil
+	end
+
+	-- Returns up to n items after `cursor`, the new cursor, and whether the list was fully walked.
+	function RedPicture.nextBatch(list, cursor, n)
+		local batch = {}
+		local i = cursor or 0
+		while #batch < n and i < #list do
+			i = i + 1
+			batch[#batch + 1] = list[i]
+		end
+		if i >= #list then return batch, 0, true end
+		return batch, i, false
+	end
+
 	-- obs = { id, category = 'air'|'ground'|'sam', pos = {x, z}, typeName?, isPlayer?, sourceKind?, object? }
 	function RedPicture.observe(pic, obs, now)
 		if type(pic) ~= 'table' or type(obs) ~= 'table' or type(now) ~= 'number' then return nil end
@@ -94451,12 +94480,129 @@ do
 		return saved
 	end
 
+	-- RED_PICTURE_DIRECTOR_BEGIN
 	-- Red fog of war gate: RED Director, PvE only, RedFogOfWar.enabled == true. Off = original behavior.
 	function Director:_redPictureActive()
 		return self.side == coalition.side.RED
 			and GlobalSettings.pvpEnabled ~= true
 			and RedPicture.isEnabled()
 	end
+
+	-- Starts the bounded sensor ingest when the gate is on and a switch reads the picture.
+	function Director:_redPictureStartIngest()
+		if self.redPictureIngestStarted or not self.config.enabled
+			or not self:_redPictureActive() or not RedPicture.ingestNeeded() then
+			return false
+		end
+		self.redPictureIngestStarted = true
+		self.redPicture = self.redPicture or RedPicture.new()
+		self.redPictureSensors = {}
+		self.redPictureCursor = 0
+		self:_log('red picture ingest started sensorsPerStep=' .. RedPicture.config('sensorsPerStep')
+			.. ' stepSec=' .. RedPicture.config('stepSec'))
+		timer.scheduleFunction(function(director, scheduleTime)
+			return director:_redPictureIngestStep(scheduleTime)
+		end, self, timer.getTime() + RedPicture.config('stepSec'))
+		return true
+	end
+
+	-- One sensor = one RED group controller (ground, air and ship groups).
+	function Director:_redPictureCollectSensors()
+		local sensors = {}
+		for _, category in ipairs({ Group.Category.GROUND, Group.Category.AIRPLANE,
+			Group.Category.HELICOPTER, Group.Category.SHIP }) do
+			for _, group in ipairs(coalition.getGroups(coalition.side.RED, category) or {}) do
+				sensors[#sensors + 1] = group
+			end
+		end
+		return sensors
+	end
+
+	local function redPictureObservation(object)
+		if not object or not object:isExist() or object:getCoalition() ~= coalition.side.BLUE then return nil end
+		local desc = object:getDesc()
+		local isSam = object:hasAttribute('SAM SR') or object:hasAttribute('SAM TR')
+		local category = RedPicture.categoryFor(desc and desc.category, isSam)
+		if not category then return nil end
+		local playerName = object.getPlayerName and object:getPlayerName() or nil
+		return { id = object.id_, category = category, pos = object:getPoint(), typeName = object:getTypeName(),
+			isPlayer = playerName ~= nil, sourceKind = 'sensor', object = object }
+	end
+
+	function Director:_redPictureIngestStep(scheduleTime)
+		if not self:_redPictureActive() or not RedPicture.ingestNeeded() then
+			self.redPictureIngestStarted = nil
+			return nil
+		end
+		local pic = self.redPicture or RedPicture.new()
+		self.redPicture = pic
+		local now = timer.getAbsTime()
+		if self.redPictureCursor == 0 then self.redPictureSensors = self:_redPictureCollectSensors() end
+		local batch
+		batch, self.redPictureCursor = RedPicture.nextBatch(self.redPictureSensors,
+			self.redPictureCursor, RedPicture.config('sensorsPerStep'))
+		for _, group in ipairs(batch) do
+			local ok, detected = pcall(function()
+				if not group:isExist() then return nil end
+				return group:getController():getDetectedTargets()
+			end)
+			if ok and type(detected) == 'table' then
+				for _, contact in pairs(detected) do
+					local okObs, obs = pcall(redPictureObservation, contact and contact.object)
+					if okObs and obs then RedPicture.observe(pic, obs, now) end
+				end
+			end
+		end
+		return scheduleTime + RedPicture.config('stepSec')
+	end
+
+	function Director:_redPictureBlueZones()
+		local zones = {}
+		for _, zone in ipairs(self.battleCommander.zones or {}) do
+			if zone.side == coalition.side.BLUE and zone.active and not zone.isHidden then
+				local cz = zone._cz or CustomZone:getByName(zone.zone)
+				if cz and cz.point then
+					local radius = cz.radius
+					if type(cz.minX) == 'number' and type(cz.maxX) == 'number'
+						and type(cz.minZ) == 'number' and type(cz.maxZ) == 'number' then
+						radius = 0.5 * math.sqrt((cz.maxX - cz.minX) ^ 2 + (cz.maxZ - cz.minZ) ^ 2)
+					end
+					if type(radius) == 'number' then
+						zones[#zones + 1] = { name = zone.zone, x = cz.point.x, z = cz.point.z, radius = radius }
+					end
+				end
+			end
+		end
+		return zones
+	end
+
+	-- Runs at the Director tick: forget stale contacts, roll up zone intel, redraw debug markers.
+	function Director:_redPictureConsolidate(now)
+		local pic = self.redPicture
+		if not pic or not self:_redPictureActive() then return end
+		RedPicture.decay(pic, now)
+		RedPicture.rollupZones(pic, self:_redPictureBlueZones(), now)
+		self:_redPictureDrawMarkers(now)
+	end
+
+	-- Debug only (debugMarkers): shows the RED picture to everyone on the F10 map.
+	local RED_PICTURE_MAX_MARKERS = 200
+	function Director:_redPictureDrawMarkers(now)
+		for _, id in ipairs(self.redPictureMarkIds or {}) do trigger.action.removeMark(id) end
+		self.redPictureMarkIds = {}
+		if not RedPicture.isEnabled('debugMarkers') or not self.redPicture then return end
+		local halfLife = RedPicture.config('halfLifeSec')
+		for _, track in pairs(self.redPicture.tracks) do
+			if #self.redPictureMarkIds >= RED_PICTURE_MAX_MARKERS then break end
+			missionMarkId = (missionMarkId or 900000000) + 1
+			local label = string.format('RED picture: %s %s%s conf %.2f age %ds', track.category,
+				tostring(track.typeName or '?'), track.isPlayer and ' (player)' or '',
+				RedPicture.confidence(track, now, halfLife), math.floor(now - track.lastSeen))
+			trigger.action.markToAll(missionMarkId, label, { x = track.x, y = 0, z = track.z }, true)
+			self.redPictureMarkIds[#self.redPictureMarkIds + 1] = missionMarkId
+		end
+	end
+	-- RED_PICTURE_DIRECTOR_END
 
 	function Director:_restoreBlueAreaCommitment(savedBlueCommitment, now)
 		self.blueAreaCommitment = nil
@@ -97318,6 +97464,7 @@ do
 		end
 		self:_updateDefensivePlan(now)
 		self:_consumeAirCombatIntelligence(now)
+		if self.redPicture then self:_redPictureConsolidate(now) end
 		self.routineCapAwareness = nil
 		self:_routineCapAwarenessTarget(now)
 		self:_reconcileRoutineCaps(now)
@@ -97404,6 +97551,7 @@ do
 		timer.scheduleFunction(function(director, scheduleTime)
 			return director:update(scheduleTime)
 		end, self, timer.getTime() + initialDelaySec)
+		self:_redPictureStartIngest()
 	end
 
 	function Director:allowsGroupSpawn(groupCommander)

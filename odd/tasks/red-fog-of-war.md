@@ -15,7 +15,7 @@ Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fo
 | ID | Specs | Content | Route | Commit |
 |---|---|---|---|---|
 | T0 | — | git baseline (`git init`, user-chosen) | inline | 705ffa1 (main) |
-| T1 | S2-S4 | Slice 1: `RedFogOfWar` config, `RedPicture` pure core, persistence block, LuaJIT tests | inline | |
+| T1 | S2-S4 | Slice 1: `RedFogOfWar` config, `RedPicture` pure core, persistence block, LuaJIT tests | inline | fd42f9d (native assess: medium, review not due) |
 | T2 | S1-S2 | Slice 2: sensor ingest, consolidate hook, F10 debug markers (`debugMarkers`) | | |
 | T3 | S1-S2 | Slice 3: C1/C5 + RedReactive swaps (`detectedPlayers`) | | |
 | T4 | S1-S2 | Slice 4a: C2/C3 swaps (`detectedSams`) | | |
@@ -31,4 +31,5 @@ Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fo
 - **L4** User: "1. instalalo 2. haz lo que creas mejor, ten en cuenta que es windows. 3. dentro del zoneCommanderv2.lua. De momento dejemos esos valores como aceptables."
 - **L5** The folder was not a git repo; the user chose `git init` + baseline commit + feature branch. LuaJIT 2.1 installed (`%LOCALAPPDATA%\Programs\LuaJIT\bin\luajit.exe`). Bash/WSL is unavailable here: use PowerShell.
 - **L7** T1 evidence: RED 16/16 failing before code; GREEN `luajit tests/red_picture_test.lua` 16 passed, 0 failed; `loadfile` compiles zoneCommanderv2.lua and both configs. Core block between `-- RED_PICTURE_CORE_BEGIN/END`; config between `-- RED_FOG_OF_WAR_CONFIG_BEGIN/END`; Director gate `Director:_redPictureActive()`; save key `redPicture` written only when active and a picture exists. Not verifiable outside DCS: the Director export/restore wiring (needs an in-game save/reload with `enabled = true`).
+- **L8** T2 evidence: RED 3 new helper tests failing; GREEN 24 passed, 0 failed (core helpers + Director wiring against DCS stubs, block `-- RED_PICTURE_DIRECTOR_BEGIN/END`), file compiles. S2 pinned: with `enabled=false`, master on without a consuming switch, PvP, or BLUE Director, no scheduler starts and no picture exists. Sensors = RED group controllers; contacts kept only if alive and BLUE; SAM = `SAM SR`/`SAM TR` attribute. Debug markers use `markToAll` (visible to all, debug only), capped at 200, redrawn each Director tick. Not verifiable outside DCS: real detection results, CPU cost, marker rendering.
 - **L6** Slice 1 decision: `RedFogOfWar` is NOT added to `FootholdConfigTrackedTableNames`, so older external configs do not get an "outdated" warning; the internal default (all false) applies. Saved times are stored as ages, because mission time restarts on reload.
