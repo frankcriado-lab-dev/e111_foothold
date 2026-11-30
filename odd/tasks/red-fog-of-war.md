@@ -14,9 +14,9 @@ Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fo
 
 | ID | Specs | Content | Route | Commit |
 |---|---|---|---|---|
-| T0 | — | git baseline (`git init`, user-chosen) | inline | 705ffa1 (main) |
-| T1 | S2-S4 | Slice 1: `RedFogOfWar` config, `RedPicture` pure core, persistence block, LuaJIT tests | inline | fd42f9d (native assess: medium, review not due) |
-| T2 | S1-S2 | Slice 2: sensor ingest, consolidate hook, F10 debug markers (`debugMarkers`) | inline | a1a41e0 (native assess: medium, review not due) |
+| T0 | — | git baseline (`git init`, user-chosen) | inline | upstream f5488a9 (main = leka1986/Lekas-Foothold 2.6.7) |
+| T1 | S2-S4 | Slice 1: `RedFogOfWar` config, `RedPicture` pure core, persistence block, LuaJIT tests | inline | 28a5b6d (native assess: medium, review not due) |
+| T2 | S1-S2 | Slice 2: sensor ingest, consolidate hook, F10 debug markers (`debugMarkers`) | inline | 2971b0a (native assess: medium, review not due) |
 | T3 | S1-S2 | Slice 3: C1/C5 + RedReactive swaps (`detectedPlayers`) | | |
 | T4 | S1-S2 | Slice 4a: C2/C3 swaps (`detectedSams`) | | |
 | T5 | S1-S2 | Slice 4b: C4 swap + direct `.built`/`.upgrades` reads (`detectedStrength`) | | |
@@ -33,3 +33,4 @@ Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fo
 - **L7** T1 evidence: RED 16/16 failing before code; GREEN `luajit tests/red_picture_test.lua` 16 passed, 0 failed; `loadfile` compiles zoneCommanderv2.lua and both configs. Core block between `-- RED_PICTURE_CORE_BEGIN/END`; config between `-- RED_FOG_OF_WAR_CONFIG_BEGIN/END`; Director gate `Director:_redPictureActive()`; save key `redPicture` written only when active and a picture exists. Not verifiable outside DCS: the Director export/restore wiring (needs an in-game save/reload with `enabled = true`).
 - **L8** T2 evidence: RED 3 new helper tests failing; GREEN 24 passed, 0 failed (core helpers + Director wiring against DCS stubs, block `-- RED_PICTURE_DIRECTOR_BEGIN/END`), file compiles. S2 pinned: with `enabled=false`, master on without a consuming switch, PvP, or BLUE Director, no scheduler starts and no picture exists. Sensors = RED group controllers; contacts kept only if alive and BLUE; SAM = `SAM SR`/`SAM TR` attribute. Debug markers use `markToAll` (visible to all, debug only), capped at 200, redrawn each Director tick. Not verifiable outside DCS: real detection results, CPU cost, marker rendering.
 - **L6** Slice 1 decision: `RedFogOfWar` is NOT added to `FootholdConfigTrackedTableNames`, so older external configs do not get an "outdated" warning; the internal default (all false) applies. Saved times are stored as ages, because mission time restarts on reload.
+- **L9** User asked to push main and the changes to GitHub. Fork+private is impossible, so the user chose a private repo with the author's history. Upstream `https://github.com/leka1986/Lekas-Foothold` HEAD f5488a9 matched the local snapshot (only `packages.lock.json` differed: a local build artifact, the upstream version was kept). Branches rebuilt: `main` = upstream/main; `feature/red-fog-of-war` = f609a7d (design doc), 28a5b6d (T1), 2971b0a (T2), 669fff9 (build-test-miz.ps1). Pushed to `origin` = `git@github.com:frankcriado/e111_foothold.git`; push to `upstream` disabled. Old local branches `local-baseline`/`local-feature` kept as a backup.
