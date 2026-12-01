@@ -5,7 +5,8 @@
 .DESCRIPTION
   Copies Missions\<mission>.miz to build\<mission>_RFW_TEST.miz (the original is never modified),
   replaces l10n/DEFAULT/zoneCommanderv2.lua and the mission's Foothold Config with the versions in
-  Common Scripts\, and sets the requested RedFogOfWar switches to true in that copy only.
+  Common Scripts\ (and l10n/DEFAULT/AIEN.lua when the mission has it), and sets the requested
+  RedFogOfWar switches to true in that copy only.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File tools\build-test-miz.ps1 -Mission PG
@@ -22,6 +23,8 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 $root = Split-Path -Parent $PSScriptRoot
+# With `powershell -File`, "-Switches a,b" arrives as one string: accept comma-separated values.
+$Switches = @($Switches | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $known = 'enabled', 'detectedPlayers', 'detectedSams', 'detectedStrength', 'blurAienShooter',
     'blurKillEvidence', 'debugMarkers', 'externalExport', 'externalImport'
 foreach ($s in $Switches) {
@@ -59,7 +62,16 @@ try {
     }
     $configText = $configText.Substring(0, $begin) + $block + $configText.Substring($end)
 
-    foreach ($pair in @(@('l10n/DEFAULT/zoneCommanderv2.lua', $zcText), @("l10n/DEFAULT/$configName", $configText))) {
+    $replacements = @(@('l10n/DEFAULT/zoneCommanderv2.lua', $zcText), @("l10n/DEFAULT/$configName", $configText))
+    if ($zip.GetEntry('l10n/DEFAULT/AIEN.lua')) {
+        $aienText = [IO.File]::ReadAllText((Join-Path $root 'Common Scripts\AIEN.lua'), $utf8)
+        $replacements += ,@('l10n/DEFAULT/AIEN.lua', $aienText)
+    }
+    else {
+        Write-Host "Note: l10n/DEFAULT/AIEN.lua is not in $($source.Name); AIEN not replaced."
+    }
+
+    foreach ($pair in $replacements) {
         $existing = $zip.GetEntry($pair[0])
         if (-not $existing) { throw "$($pair[0]) is not in $($source.Name)" }
         $existing.Delete()

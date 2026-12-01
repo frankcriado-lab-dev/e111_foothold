@@ -835,5 +835,149 @@ test('S7: one gated C4 entry point; the original is renamed and the result check
 	assert(src:find('math.min(1, self:_redPictureStrengthRatio(targetZone, strengthRatio)))', 1, true))
 end)
 
+-- Slice 5 (S8): position blur (blurKillEvidence, blurAienShooter).
+local function seqRng(values)
+	local i = 0
+	return function() i = i + 1; return values[(i - 1) % #values + 1] end
+end
+
+local function dist2d(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2) end
+
+test('S8: blurPoint is deterministic with an rng, keeps y, stays in the disk and is uniform by area', function()
+	local RP = freshCore(nil)
+	local p = { x = 100, y = 7, z = -50 }
+	local a = RP.blurPoint(p, 300, seqRng({ 1, 0 })) -- r = 300, angle 0
+	assert(a ~= p and near(a.x, 400) and near(a.z, -50) and a.y == 7)
+	local b = RP.blurPoint(p, 300, seqRng({ 0.25, 0.25 })) -- r = 300 * sqrt(0.25) = 150, angle 90 deg
+	assert(near(b.x, 100, 1e-6) and near(b.z, 100) and b.y == 7)
+	local c = RP.blurPoint(p, 300, seqRng({ 0, 0.7 }))
+	assert(near(c.x, 100) and near(c.z, -50))
+	assert(p.x == 100 and p.y == 7 and p.z == -50, 'input untouched')
+	math.randomseed(42)
+	local maxD, sumD2, n = 0, 0, 2000
+	for _ = 1, n do
+		local d = dist2d(RP.blurPoint(p, 2000), p)
+		maxD = math.max(maxD, d)
+		sumD2 = sumD2 + d * d
+	end
+	assert(maxD <= 2000 + 1e-6)
+	assert(math.abs(sumD2 / n / (2000 * 2000) - 0.5) < 0.05) -- uniform disk: E[d^2] = R^2 / 2
+end)
+
+local BLUR_KILL_ON = { enabled = true, blurKillEvidence = true }
+
+test('S8: kill evidence keeps RED and tracked BLUE victims exact, blurs untracked BLUE victims', function()
+	local director, _, _, _, RP, env = directorWorld(BLUR_KILL_ON)
+	director.redPicture = RP.new()
+	RP.observe(director.redPicture, { id = 11, category = 'air', pos = { x = 0, z = 0 } }, 1000)
+	local p = { x = 5000, y = 1000, z = -3000 }
+	local f = env.redPictureKillEvidencePoint
+	assert(f(1, 11, p, 1000) == p and f(1, 99, p, 1000) == p) -- RED victim: own knowledge
+	assert(f(2, 11, p, 1000) == p and f(2, 11, p) == p)        -- tracked BLUE (timer default now)
+	assert(f(2, 11, p, 1200) == p)                            -- conf 0.315 >= 0.3
+	assert(f(2, 11, p, 1240) ~= p)                            -- conf 0.25 < 0.3: blurred
+	local q = f(2, 99, p, 1000, seqRng({ 1, 0 }))
+	assert(q ~= p and near(q.x, 7000) and near(q.z, -3000) and q.y == 1000)
+	assert(f(2, nil, p, 1000) ~= p)
+	math.randomseed(7)
+	for _ = 1, 200 do assert(dist2d(f(2, 99, p, 1000), p) <= 2000 + 1e-6) end
+	director.redPicture = nil
+	assert(f(2, 11, p, 1000) ~= p) -- no picture: not known, blurred
+	local d2, _, _, _, RP2, env2 = directorWorld({ enabled = true, blurKillEvidence = true, samKnownThreshold = 0.5 })
+	d2.redPicture = RP2.new()
+	RP2.observe(d2.redPicture, { id = 11, category = 'air', pos = { x = 0, z = 0 } }, 1000)
+	assert(env2.redPictureKillEvidencePoint(2, 11, p, 1120) == p) -- threshold inclusive (conf 0.5)
+	assert(env2.redPictureKillEvidencePoint(2, 11, p, 1121) ~= p)
+end)
+
+test('S2: kill evidence returns the same point unless blurKillEvidence is on for the RED Director in PvE', function()
+	local cases = {
+		{ cfg = { enabled = true, detectedPlayers = true } }, -- blurKillEvidence off
+		{ cfg = { enabled = false, blurKillEvidence = true } }, -- master off
+		{ cfg = { enabled = true, blurKillEvidence = 1 } },   -- not a strict boolean
+		{ cfg = nil },
+		{ cfg = BLUR_KILL_ON, pvp = true },
+		{ cfg = BLUR_KILL_ON, noDirector = true },
+	}
+	for i, case in ipairs(cases) do
+		local director, _, _, _, RP, env = directorWorld(case.cfg, case.pvp)
+		director.redPicture = RP.new()
+		if case.noDirector then env.Director.instancesBySide = {} end
+		local p = { x = 1, y = 2, z = 3 }
+		local r = env.redPictureKillEvidencePoint(2, 99, p, 1000, function() return 0.9 end)
+		assert(r == p and p.x == 1 and p.y == 2 and p.z == 3, 'case ' .. i)
+		assert(env.redPictureKillEvidencePoint(2, 99, nil, 1000) == nil, 'case ' .. i)
+	end
+end)
+
+local AIEN_ON = { enabled = true, blurAienShooter = true }
+
+test('S8: AIEN shooter point for a RED group is blurred by detection state', function()
+	local _, _, _, _, _, env = directorWorld(AIEN_ON)
+	local f = env.redPictureAienShooterPoint
+	local p = { x = 10, y = 4, z = 20 }
+	local d = f(1, true, p, seqRng({ 1, 0 }))
+	assert(d ~= p and near(d.x, 310) and near(d.z, 20) and d.y == 4)
+	assert(near(f(1, false, p, seqRng({ 1, 0 })).x, 2010))
+	assert(near(f(1, nil, p, seqRng({ 1, 0 })).x, 2010))
+	math.randomseed(3)
+	for _ = 1, 200 do
+		assert(dist2d(f(1, true, p), p) <= 300 + 1e-6)
+		assert(dist2d(f(1, false, p), p) <= 2000 + 1e-6)
+	end
+	assert(p.x == 10 and p.z == 20)
+end)
+
+test('S2: AIEN shooter point is the same table when off, PvP, for BLUE or without a point', function()
+	local cases = {
+		{ cfg = { enabled = true, blurKillEvidence = true } },  -- blurAienShooter off
+		{ cfg = { enabled = false, blurAienShooter = true } },  -- master off
+		{ cfg = { enabled = true, blurAienShooter = 'true' } }, -- not a strict boolean
+		{ cfg = AIEN_ON, pvp = true },
+		{ cfg = AIEN_ON, side = 2 },                              -- BLUE reacting group
+	}
+	for i, case in ipairs(cases) do
+		local _, _, _, _, _, env = directorWorld(case.cfg, case.pvp)
+		local p = { x = 1, y = 2, z = 3 }
+		assert(env.redPictureAienShooterPoint(case.side or 1, true, p, function() return 0.9 end) == p, 'case ' .. i)
+		assert(p.x == 1 and p.y == 2 and p.z == 3, 'case ' .. i)
+	end
+	local _, _, _, _, _, env = directorWorld(AIEN_ON)
+	assert(env.redPictureAienShooterPoint(1, true, nil) == nil)
+end)
+
+-- The real AIEN call site, run as a function: it must not assume zoneCommanderv2.lua (RedPicture) is loaded.
+local aienPath = root .. '/Common Scripts/AIEN.lua'
+local function aienSite(env)
+	local body = extract(aienPath, '-- Red fog of war (blurAienShooter', 'o_cat, s_cat = shooter:getCategory()')
+	local chunk = assert(loadstring('return function(groupCoalition, s_detected, a_pos)\n' .. body
+		.. '\nreturn a_pos end', '@aienSite'))
+	setfenv(chunk, env)
+	return chunk()
+end
+
+test('S8/S2: the AIEN call site blurs only through the gated helper and tolerates a missing RedPicture', function()
+	local p = { x = 1, y = 2, z = 3 }
+	assert(aienSite({ type = type })(1, true, p) == p)                             -- zoneCommanderv2 not loaded
+	assert(aienSite({ type = type, RedPicture = {} })(1, true, p) == p)             -- no isEnabled
+	local calls = 0
+	local spyEnv = { type = type, RedPicture = { isEnabled = function() return false end },
+		redPictureAienShooterPoint = function() calls = calls + 1 end }
+	assert(aienSite(spyEnv)(1, true, p) == p and calls == 0)                        -- off: helper never called
+	local _, _, _, _, _, env = directorWorld({ enabled = true, blurAienShooter = true })
+	local site = aienSite(env)
+	local r = site(1, true, p)
+	assert(r ~= p and dist2d(r, p) <= 300 + 1e-6)
+	assert(site(2, true, p) == p)
+	env.RedFogOfWar.blurAienShooter = false                                          -- evaluated at call time
+	assert(site(1, true, p) == p)
+end)
+
+test('S8: both PvE kill-evidence sites pass the victim side and id to the gated helper (source pin)', function()
+	local src = readFile(zcPath)
+	assert(src:find('redPictureKillEvidencePoint(targetSide, target.id_, target:getPoint()),', 1, true))
+	assert(src:find("RedPicture.isEnabled('blurKillEvidence')\n\t\t\t\t\t\tand redPictureKillEvidencePoint(target:getCoalition(), target.id_, targetPoint) or targetPoint,", 1, true))
+end)
+
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

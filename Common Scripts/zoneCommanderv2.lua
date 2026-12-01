@@ -43184,7 +43184,7 @@ end
 					self:_recordDirectorAirCombatEvidence(
 						killerGroup and killerGroup:getName() or nil,
 						targetGroup:getName(),
-						target:getPoint(),
+						redPictureKillEvidencePoint(targetSide, target.id_, target:getPoint()),
 						unitCategory
 					)
 					end
@@ -43337,7 +43337,8 @@ end
 				self:_recordDirectorAirCombatEvidence(
 					groupname,
 					targetGroup:getName(),
-					targetPoint,
+					RedPicture.isEnabled('blurKillEvidence')
+						and redPictureKillEvidencePoint(target:getCoalition(), target.id_, targetPoint) or targetPoint,
 					unitCategory
 				)
 				end
@@ -72089,6 +72090,15 @@ do
 		return conf * intel.observedReadiness + (1 - conf) * prior
 	end
 
+	-- New point at a uniform random offset inside a disk of radius maxErrorM around `point` (y kept).
+	-- sqrt of the radius roll gives a uniform density over the disk area. rng defaults to math.random.
+	function RedPicture.blurPoint(point, maxErrorM, rng)
+		rng = type(rng) == 'function' and rng or math.random
+		local r = maxErrorM * math.sqrt(rng())
+		local a = 2 * math.pi * rng()
+		return { x = point.x + r * math.cos(a), y = point.y, z = point.z + r * math.sin(a) }
+	end
+
 	-- Same shape as BattleCommander:getPlayerSnapshot(side, now): { side, builtAt, rows, byUnitId }, row =
 	-- { unit, playerName, unitType, category, isAirplane, isHelicopter, point = {x, y, z}, confidence }.
 	-- Only remembered 'air' player tracks with an object reference and conf >= playerKnownThreshold, at their
@@ -94846,6 +94856,34 @@ do
 			return RedPicture.blendReadiness(self.redPicture, targetZone.zone, timer.getAbsTime())
 		end
 		return ratio
+	end
+
+	-- blurKillEvidence (S8): kill-evidence point recorded for the RED Director (the only PvE consumer). A RED victim
+	-- keeps its exact position (own knowledge); a BLUE victim is exact only if the RED picture tracks it with
+	-- confidence >= samKnownThreshold, else blurred within shooterErrorUndetectedM. Switch or master off, PvP or no
+	-- RED Director: returns `point` itself, unchanged.
+	function redPictureKillEvidencePoint(victimSide, victimId, point, now, rng)
+		if not RedPicture.isEnabled('blurKillEvidence') or type(point) ~= 'table' then return point end
+		local director = Director:getForSide(coalition.side.RED)
+		if not director or not director:_redPictureActive() or victimSide ~= coalition.side.BLUE then return point end
+		local pic = director.redPicture
+		local track = pic and victimId ~= nil and pic.tracks[victimId] or nil
+		if track and RedPicture.confidence(track, now or timer.getAbsTime())
+			>= RedPicture.config('samKnownThreshold') then
+			return point
+		end
+		return RedPicture.blurPoint(point, RedPicture.config('shooterErrorUndetectedM'), rng or director.redPictureRng)
+	end
+
+	-- blurAienShooter (S8): the AIEN shooter position seen by a RED reacting group (PvE) is blurred within
+	-- shooterErrorDetectedM when that group detects the shooter, else shooterErrorUndetectedM. Otherwise `point`.
+	function redPictureAienShooterPoint(reactingSide, detected, point, rng)
+		if not RedPicture.isEnabled('blurAienShooter') or GlobalSettings.pvpEnabled == true
+			or reactingSide ~= coalition.side.RED or type(point) ~= 'table' then
+			return point
+		end
+		return RedPicture.blurPoint(point,
+			RedPicture.config(detected and 'shooterErrorDetectedM' or 'shooterErrorUndetectedM'), rng)
 	end
 	-- RED_PICTURE_DIRECTOR_END
 

@@ -15386,6 +15386,11 @@ end
     
                                         -- parameters identification
                                         s_detected , s_visible , s_lastTime , s_type , s_distance , s_lastPos , s_lastVel = con:isTargetDetected(shooter)
+
+                                        -- Red fog of war (blurAienShooter, zoneCommanderv2.lua): approximate shooter position for RED in PvE; off = exact
+                                        if type(RedPicture) == 'table' and RedPicture.isEnabled and RedPicture.isEnabled('blurAienShooter') and type(redPictureAienShooterPoint) == 'function' then
+                                            a_pos = redPictureAienShooterPoint(groupCoalition, s_detected, a_pos)
+                                        end
     
                                         o_cat, s_cat = shooter:getCategory()
                                         s_cls = getUnitClass(shooter)

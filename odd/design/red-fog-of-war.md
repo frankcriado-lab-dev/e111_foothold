@@ -164,6 +164,31 @@ which is knowing where players are, without touching target-strength balance.
   If the victim is red, its own position is legitimate knowledge, so keep it. If the
   victim is blue, the red side only knows the position if a sensor saw it, so apply the
   same rule as for the shooter.
+- **Done (T6, S8).** Core `RedPicture.blurPoint(point, maxErrorM, rng)`: new table, uniform over the disk
+  (`r = R * sqrt(u)`), `y` kept. Director-block helpers, both returning the given `point` table itself when off:
+  - **Kill evidence finding:** `_recordDirectorAirCombatEvidence(killer, victimGroup, point, ...)` stores the
+    *victim's* `target:getPoint()` at the kill. Two PvE writers: `_handleRewardAiKillEvidence` (AI killer, victim
+    any side `~= killer`) and `_handleRewardEnemyKill` (player killer, so in PvE the victim is normally RED).
+    `_resolveDirectorAirCombatEvidence` copies that point into both initiator and target of the kill event, and in
+    PvE only the RED Director drains it (`_consumeAirCombatIntelligence`: `hostileAir` uses it as the BLUE shooter
+    area when RED dies, `redAirSuccess` / `redGroundAirSuccess` as the BLUE victim position). So the consumer is
+    always RED in PvE; PvP branches are untouched. Both PvE writers call
+    `redPictureKillEvidencePoint(victimSide, victimId, point, now?, rng?)` (gate: `enabled` + `blurKillEvidence`,
+    RED Director exists and `_redPictureActive()`): victim not BLUE = exact; BLUE victim tracked by `id_` with
+    `confidence >= samKnownThreshold` = exact; else blurred within `shooterErrorUndetectedM`. The blur happens at
+    record time (the victim object still exists). Gap: a RED victim's point, which `hostileAir` also treats as the
+    shooter's area, stays exact (it is RED's own position).
+  - **AIEN:** one guarded call right after `con:isTargetDetected(shooter)` (`AIEN.lua` ~15390):
+    `type(RedPicture) == 'table' and RedPicture.isEnabled and RedPicture.isEnabled('blurAienShooter') and
+    type(redPictureAienShooterPoint) == 'function'`, evaluated at call time. Helper
+    `redPictureAienShooterPoint(reactingSide, detected, point, rng?)`: RED reacting group, PvE → radius
+    `shooterErrorDetectedM` if `s_detected` else `shooterErrorUndetectedM`. All later uses of `a_pos` (close check,
+    attack/fire-support reactions, `reportAIENEnemyPositionAttack`) see the blurred point; counter-battery still
+    reads `shooter:getPoint()` (~15610) and the dismount distance (~15326) is exact (gaps).
+  - **AIEN load-order finding:** not determinable from the repository (the DO SCRIPT triggers live inside the
+    binary `.miz` files). AIEN.lua and zoneCommanderv2.lua only reference each other at run time (`bc:...`,
+    `AIEN.ReactToSmoke`), so the call-time guard works in either order. `tools/build-test-miz.ps1` now also
+    replaces `l10n/DEFAULT/AIEN.lua` when the mission contains it.
 
 ### 3.8 Gate
 Every replacement is gated by
@@ -185,7 +210,7 @@ BLUE, PvP and the mission board keep today's code paths byte-for-byte.
 | `_capAttackTargetRelevant` (86609) | when gated, use the detected player snapshot. **T3 finding:** `getClosestCapZonesToPlayers` reads no player position; it ranks CAP targets from player spawn anchors (`playerZoneSpawn`) and cached distances. Its only player input is the count `getBluePlayersCount()` (CAP limit). **Decided (T3, C5-A):** unchanged |
 | `Director:update` (between 97012 and 97017) | `RedPicture:consolidate(now)` |
 | Director persistence (`exportPersistence`, 93575; restore via `pendingPersistence`, 96985) | add an optional `redPicture` block; a missing block means an empty picture |
-| `AIEN.lua:15385` | blur when full |
+| `AIEN.lua:15385` | **Done (T6, S8)**: `blurAienShooter`, see §3.7 |
 
 Known gap (T3, C5-A): the BLUE player count (`getBluePlayersCount()`) stays ground truth for RED, so RED still knows how many BLUE players are online and its CAP limit scales with them.
 
@@ -319,8 +344,13 @@ Every slice must prove that with its switch `false` the behavior is unchanged (�
 2. ~~Prior values~~ Decided: the defaults in §5 are accepted as the starting point.
 3. ~~Default level~~ Resolved by R1: every switch defaults to `false`; the server owner opts in.
 4. *(unverified)* ~~The return shape of `getPlayerSnapshot` (61226)~~ (verified in T3, §4); the direct reads at 81701,
-   83893-83894 and 84890; which side the kill-evidence victim is on (43184); whether the C1
+   83893-83894 and 84890; ~~which side the kill-evidence victim is on (43184)~~ (T6: the stored point is the
+   victim's; the victim can be either side; consumer is the RED Director in PvE, §3.7); whether the C1
    swap covers the red uses of `CapRef`.
+7. *(T6 decisions, parity first)* The kill-evidence blur is applied when the evidence is recorded, not when the
+   Director consumes it; no picture yet counts as untracked (blurred). AIEN blur is placed after
+   `isTargetDetected`, so the `s_close` check uses the blurred point too. `blurAienShooter` does not start the
+   sensor ingest (it needs only the group's own detection). AIEN load order is unverified (inside the `.miz`).
 5. *(to confirm)* T4 choices made without an answer from the parent (worker query timed out), each a
    one-line change: (Q1) only `RED_DIRECTOR_SEAD_SENSOR_TYPES` radars count, for parity with the original
    (fog removes knowledge, never adds targets); (Q2) a known non-LR radar answers long range `false`;
