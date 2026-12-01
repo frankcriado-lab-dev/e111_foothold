@@ -307,16 +307,57 @@ Recommendation: **A**, written as a self-contained block with a single public ta
 
 ---
 
-## 9. Prepared interface for a future external brain (phase B, not built now)
+## 9. File interface for an external brain (phase B, slice 6 / T7)
 
 The mission already writes to `Missions/Saves` through `io`/`lfs` (`Utils.saveTable`, ZC:7241,
 7312; `foothold.status`, ZC:45156). It also assumes a desanitized `MissionScripting.lua`
 (`tools/FootholdConfigManager/MainForm.cs:2963`), so a file-based interface adds no new risk.
-- **Export.** On each consolidate, optionally write `Saves/redpicture.lua` with a
-  serialized red picture.
-- **Import.** On each consolidate, if `Saves/redpicture_adjust.lua` exists, `loadfile` it,
-  apply only **whitelisted** keys of `RedFogOfWar` and selected Director config fields,
-  clamped to safe ranges, then rename the file as consumed.
+
+Both switches are gated like the others: RED Director, PvE, `enabled == true` and the switch
+`== true`. Off = no file is read or written. Both run inside `Director:_redPictureConsolidate`
+(every RED Director tick): the import first, the export last. All file access goes through
+`RedPicture.io` (`savesDir`, `readFile`, `rename`, `remove`, `saveTable`, `log`), the test seam.
+Missing `lfs`/`io`/`Utils` or any error is swallowed (`pcall`) and never stops the Director.
+
+- **Export (`externalExport`).** Writes `<DCS>\Missions\Saves\redpicture.lua` once per consolidate
+  with `Utils.saveTable`, as the global `RedPictureExport`: the `RedPicture.export` table
+  (`tracks`, `zoneIntel`, `samAssumptions`, times as ages in seconds) plus `version = 1` and
+  `exportedAt` (mission time). `externalExport` also starts the sensor ingest, so the file has
+  content even when no other consumer switch is on.
+- **Import (`externalImport`).** If `<DCS>\Missions\Saves\redpicture_adjust.lua` exists, its text is run
+  by `RedPicture.loadAdjustText` in an **empty** environment (no `os`, `io`, `RedFogOfWar`,
+  `print`...; binary chunks rejected). It must `return` a table or set a global
+  `RedPictureAdjust` table. Example:
+
+  ```lua
+  return { halfLifeSec = { air = 90 }, samPrior = { default = 0.4 } }
+  ```
+
+  `RedPicture.applyAdjustments` writes into the live `RedFogOfWar` only the keys below, clamped
+  to the range (inclusive); non-numbers, NaN, unknown keys and every switch are ignored. Then the
+  file is renamed to `redpicture_adjust.consumed.lua` (an older consumed file is replaced); if the
+  rename fails it is removed, and if that fails too the same text is never applied again. The
+  applied keys are logged (`env.info`, `RedPicture: adjust applied: ...`). A malformed file
+  changes nothing, stays in place (it may still be being written) and is logged once per error.
+
+  | Key | Range |
+  |---|---|
+  | `sensorsPerStep` | 1-50, rounded to an integer |
+  | `stepSec` | 0.5-30 |
+  | `halfLifeSec.air` | 10-7200 |
+  | `halfLifeSec.ground` | 60-86400 |
+  | `halfLifeSec.sam` | 60-86400 |
+  | `dropBelow` | 0.001-0.5 |
+  | `samKnownThreshold`, `playerKnownThreshold` | 0.05-0.95 |
+  | `samPrior.airbase`, `samPrior.default` | 0-1 |
+  | `samPriorRange` | 1000-150000 (metres) |
+  | `readinessPrior` | 0-1 |
+  | `shooterErrorDetectedM` | 0-5000 |
+  | `shooterErrorUndetectedM` | 0-20000 |
+
+  Note: `RedPicture.config` only accepts numbers `> 0`, so an applied `0` falls back to the
+  default; use a small value (for example `0.001`) instead. Director config fields are not
+  adjustable (not built).
 
 ---
 

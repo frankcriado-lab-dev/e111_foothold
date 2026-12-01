@@ -71904,7 +71904,8 @@ do
 	end
 
 	-- Sensor ingest runs only when the master switch and at least one switch that reads the picture are on.
-	local INGEST_CONSUMERS = { 'debugMarkers', 'detectedPlayers', 'detectedSams', 'detectedStrength', 'blurKillEvidence' }
+	local INGEST_CONSUMERS = { 'debugMarkers', 'detectedPlayers', 'detectedSams', 'detectedStrength', 'blurKillEvidence',
+		'externalExport' }
 	function RedPicture.ingestNeeded()
 		for _, switch in ipairs(INGEST_CONSUMERS) do
 			if RedPicture.isEnabled(switch) then return true end
@@ -72204,6 +72205,67 @@ do
 			end
 		end
 		return pic
+	end
+
+	-- externalImport (S9): the only RedFogOfWar keys an adjust file may change, with their inclusive ranges.
+	-- { key, subKey?, min, max, integer? }. Switches are never listed, so they can never be changed from a file.
+	local ADJUST_RANGES = {
+		{ 'sensorsPerStep', nil, 1, 50, true }, { 'stepSec', nil, 0.5, 30 },
+		{ 'halfLifeSec', 'air', 10, 7200 }, { 'halfLifeSec', 'ground', 60, 86400 }, { 'halfLifeSec', 'sam', 60, 86400 },
+		{ 'dropBelow', nil, 0.001, 0.5 }, { 'samKnownThreshold', nil, 0.05, 0.95 },
+		{ 'playerKnownThreshold', nil, 0.05, 0.95 }, { 'samPrior', 'airbase', 0, 1 }, { 'samPrior', 'default', 0, 1 },
+		{ 'samPriorRange', nil, 1000, 150000 }, { 'readinessPrior', nil, 0, 1 },
+		{ 'shooterErrorDetectedM', nil, 0, 5000 }, { 'shooterErrorUndetectedM', nil, 0, 20000 },
+	}
+	RedPicture.ADJUST_RANGES = ADJUST_RANGES
+
+	-- Writes the whitelisted numeric keys of `adjust` into `cfg`, clamped (integers rounded); everything else is
+	-- ignored. Returns the applied keys ('halfLifeSec.air' for nested ones) in whitelist order.
+	function RedPicture.applyAdjustments(cfg, adjust)
+		local applied, writes = {}, {}
+		if type(cfg) ~= 'table' or type(adjust) ~= 'table' then return applied end
+		for _, range in ipairs(ADJUST_RANGES) do
+			local key, sub, lo, hi = range[1], range[2], range[3], range[4]
+			local value = adjust[key]
+			if sub then value = type(value) == 'table' and value[sub] or nil end
+			if type(value) == 'number' and value == value then
+				value = math.max(lo, math.min(hi, value))
+				if range[5] then value = math.floor(value + 0.5) end
+				writes[#writes + 1] = { key, sub, value }
+				applied[#applied + 1] = sub and (key .. '.' .. sub) or key
+			end
+		end
+		for _, w in ipairs(writes) do
+			if w[2] then
+				if type(cfg[w[1]]) ~= 'table' then cfg[w[1]] = {} end
+				cfg[w[1]][w[2]] = w[3]
+			else
+				cfg[w[1]] = w[3]
+			end
+		end
+		return applied
+	end
+
+	-- Runs adjust-file text in an empty environment (no globals: no os, io, RedFogOfWar). Accepts a returned table
+	-- or a `RedPictureAdjust` table set by the text. Returns the table, or nil and an error; never throws.
+	function RedPicture.loadAdjustText(text)
+		if type(text) ~= 'string' then return nil, 'no text' end
+		if text:byte(1) == 27 then return nil, 'binary chunks are not accepted' end
+		if #text > 65536 then return nil, 'adjust file too large' end
+		local chunk, err = loadstring(text, '=redpicture_adjust')
+		if not chunk then return nil, err end
+		local sandbox = {}
+		setfenv(chunk, sandbox)
+		-- Instruction budget when the debug library is available, so a runaway loop cannot freeze the server.
+		local sethook = type(debug) == 'table' and type(debug.sethook) == 'function' and debug.sethook or nil
+		if sethook and type(jit) == 'table' and type(jit.off) == 'function' then jit.off(chunk, true) end -- hooks skip JIT code
+		if sethook then sethook(function() error('instruction budget exceeded') end, '', 1000000) end
+		local ok, result = pcall(chunk)
+		if sethook then sethook() end
+		if not ok then return nil, tostring(result) end
+		if type(result) == 'table' then return result end
+		if type(rawget(sandbox, 'RedPictureAdjust')) == 'table' then return sandbox.RedPictureAdjust end
+		return nil, 'no adjustment table'
 	end
 end
 -- RED_PICTURE_CORE_END
@@ -94701,6 +94763,7 @@ do
 		RedPicture.rollupZones(pic, zones, now)
 		if recordStrength then self:_redPictureRecordReadiness(zones, seenBefore, now) end
 		self:_redPictureDrawMarkers(now)
+		self:_redPictureExport(now)
 	end
 
 	-- S7 recording: the ground-truth readiness ratio (original C4, never the gated one) is stored only for the
@@ -94884,6 +94947,70 @@ do
 		end
 		return RedPicture.blurPoint(point,
 			RedPicture.config(detected and 'shooterErrorDetectedM' or 'shooterErrorUndetectedM'), rng)
+	end
+
+	-- S9 file interface (externalExport / externalImport). RedPicture.io is the only file seam; tests stub it.
+	RedPicture.io = {
+		savesDir = function()
+			if not (lfs and lfs.writedir) then return nil end
+			return lfs.writedir() .. 'Missions\\Saves\\'
+		end,
+		readFile = function(path)
+			local f = io and io.open(path, 'r')
+			if not f then return nil end
+			local text = f:read('*a')
+			f:close()
+			return text
+		end,
+		rename = function(from, to) return os.rename(from, to) end,
+		remove = function(path) return os.remove(path) end,
+		saveTable = function(path, name, data) return Utils.saveTable(path, name, data) end,
+		log = function(msg) if env and env.info then env.info(msg) end end,
+	}
+
+	-- Gate for both file switches: RED Director, PvE, enabled + switch (strict booleans).
+	function Director:_redPictureExternal(switch)
+		return RedPicture.isEnabled(switch) and self:_redPictureActive() or false
+	end
+
+	-- externalExport: <Saves>\redpicture.lua = RedPictureExport { version, exportedAt, tracks, zoneIntel, samAssumptions }.
+	function Director:_redPictureExport(now)
+		if not self.redPicture or not self:_redPictureExternal('externalExport') then return false end
+		return pcall(function()
+			local dir = RedPicture.io.savesDir()
+			if type(dir) ~= 'string' then return end
+			local data = RedPicture.export(self.redPicture, now)
+			data.version, data.exportedAt = 1, now
+			RedPicture.io.saveTable(dir .. 'redpicture.lua', 'RedPictureExport', data)
+		end)
+	end
+
+	-- externalImport: applies <Saves>\redpicture_adjust.lua once, then renames it to redpicture_adjust.consumed.lua
+	-- (or removes it). A malformed file changes nothing and stays for the next tick. Returns the applied keys.
+	function Director:_redPictureImportAdjust()
+		if not self:_redPictureExternal('externalImport') then return nil end
+		local ok, keys = pcall(function()
+			local fs = RedPicture.io
+			local dir = fs.savesDir()
+			if type(dir) ~= 'string' then return nil end
+			local path, consumed = dir .. 'redpicture_adjust.lua', dir .. 'redpicture_adjust.consumed.lua'
+			local text = fs.readFile(path)
+			if type(text) ~= 'string' or text == self.redPictureAdjustDone then return nil end
+			local adjust, err = RedPicture.loadAdjustText(text)
+			if not adjust then
+				if err ~= self.redPictureAdjustError then pcall(fs.log, 'RedPicture: adjust file ignored: ' .. tostring(err)) end
+				self.redPictureAdjustError = err
+				return nil
+			end
+			local applied = RedPicture.applyAdjustments(RedFogOfWar, adjust)
+			self.redPictureAdjustDone, self.redPictureAdjustError = text, nil -- never applied twice, even if stuck
+			pcall(fs.remove, consumed)
+			local okRename, renamed = pcall(fs.rename, path, consumed)
+			if not (okRename and renamed) then pcall(fs.remove, path) end
+			pcall(fs.log, 'RedPicture: adjust applied: ' .. (#applied > 0 and table.concat(applied, ', ') or 'none'))
+			return applied
+		end)
+		return ok and keys or nil
 	end
 	-- RED_PICTURE_DIRECTOR_END
 
@@ -97747,6 +97874,7 @@ do
 		end
 		self:_updateDefensivePlan(now)
 		self:_consumeAirCombatIntelligence(now)
+		self:_redPictureImportAdjust() -- no-op unless externalImport is on; needs no picture
 		if self.redPicture then self:_redPictureConsolidate(now) end
 		self.routineCapAwareness = nil
 		self:_routineCapAwarenessTarget(now)

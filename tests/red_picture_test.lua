@@ -253,7 +253,9 @@ test('ingestNeeded only when enabled and a consuming switch is on', function()
 	assert(freshCore({ enabled = true }).ingestNeeded() == false)
 	assert(freshCore({ enabled = false, debugMarkers = true }).ingestNeeded() == false)
 	assert(freshCore({ enabled = true, blurAienShooter = true }).ingestNeeded() == false)
-	for _, key in ipairs({ 'debugMarkers', 'detectedPlayers', 'detectedSams', 'detectedStrength', 'blurKillEvidence' }) do
+	assert(freshCore({ enabled = true, externalImport = true }).ingestNeeded() == false)
+	for _, key in ipairs({ 'debugMarkers', 'detectedPlayers', 'detectedSams', 'detectedStrength', 'blurKillEvidence',
+		'externalExport' }) do
 		assert(freshCore({ enabled = true, [key] = true }).ingestNeeded() == true, key)
 	end
 end)
@@ -977,6 +979,217 @@ test('S8: both PvE kill-evidence sites pass the victim side and id to the gated 
 	local src = readFile(zcPath)
 	assert(src:find('redPictureKillEvidencePoint(targetSide, target.id_, target:getPoint()),', 1, true))
 	assert(src:find("RedPicture.isEnabled('blurKillEvidence')\n\t\t\t\t\t\tand redPictureKillEvidencePoint(target:getCoalition(), target.id_, targetPoint) or targetPoint,", 1, true))
+end)
+
+-- Slice 6 (S9): external export / import. RedPicture.io is replaced by spies; no real file is touched.
+local ADJUST, CONSUMED, EXPORT = 'S\\redpicture_adjust.lua', 'S\\redpicture_adjust.consumed.lua', 'S\\redpicture.lua'
+
+local function fileWorld(cfg, files, pvp)
+	local director, _, _, _, RP, env = directorWorld(cfg, pvp)
+	director.redPicture = RP.new()
+	files = files or {}
+	local spy = { saves = {}, reads = {}, renames = {}, removes = {}, logs = {} }
+	RP.io = {
+		savesDir = function() return 'S\\' end,
+		readFile = function(p) spy.reads[#spy.reads + 1] = p; return files[p] end,
+		rename = function(a, b)
+			spy.renames[#spy.renames + 1] = { a, b }
+			if spy.renameFails then return nil, 'denied' end
+			files[b], files[a] = files[a], nil
+			return true
+		end,
+		remove = function(p)
+			spy.removes[#spy.removes + 1] = p
+			if spy.removeFails then return nil, 'denied' end
+			files[p] = nil
+			return true
+		end,
+		saveTable = function(p, name, data) spy.saves[#spy.saves + 1] = { path = p, name = name, data = data } end,
+		log = function(m) spy.logs[#spy.logs + 1] = m end,
+	}
+	return director, RP, env, spy, files
+end
+
+local function snapshotCfg(t)
+	local out = {}
+	for k, v in pairs(t) do out[k] = type(v) == 'table' and snapshotCfg(v) or v end
+	return out
+end
+
+local function sameCfg(a, b)
+	for k, v in pairs(a) do
+		if type(v) == 'table' then
+			if type(b[k]) ~= 'table' or not sameCfg(v, b[k]) then return false end
+		elseif b[k] ~= v then return false end
+	end
+	for k in pairs(b) do if a[k] == nil then return false end end
+	return true
+end
+
+test('S9: default io seam builds the Saves path and delegates to Utils.saveTable', function()
+	local _, _, _, _, RP, env = directorWorld({ enabled = true })
+	assert(RP.io.savesDir() == nil) -- no lfs
+	env.lfs = { writedir = function() return 'C:\\DCS\\' end }
+	assert(RP.io.savesDir() == 'C:\\DCS\\Missions\\Saves\\')
+	local got
+	env.Utils = { saveTable = function(...) got = { ... } end }
+	local data = {}
+	RP.io.saveTable('p', 'n', data)
+	assert(got[1] == 'p' and got[2] == 'n' and got[3] == data)
+	assert(RP.io.readFile(root .. '/tests/__no_such_redpicture_file__.lua') == nil)
+end)
+
+test('S9: externalExport writes the header and the exported picture once per consolidate', function()
+	local d, RP, _, spy = fileWorld({ enabled = true, externalExport = true })
+	RP.observe(d.redPicture, { id = 12, category = 'sam', typeName = 'Hawk sr', pos = { x = 10, z = 0 } }, 900)
+	d:_redPictureConsolidate(1000)
+	assert(#spy.saves == 1 and #spy.reads == 0)
+	local s = spy.saves[1]
+	assert(s.path == EXPORT and s.name == 'RedPictureExport')
+	assert(s.data.version == 1 and s.data.exportedAt == 1000)
+	assert(s.data.tracks[1].id == 12 and s.data.tracks[1].ageSec == 100 and s.data.zoneIntel.Alpha)
+	assert(RP.import(s.data, 0).tracks[12], 'export round-trips through import')
+	d:_redPictureConsolidate(1030)
+	assert(#spy.saves == 2)
+end)
+
+test('S9: export failures are silent and never stop the consolidate', function()
+	local d, RP, _, spy = fileWorld({ enabled = true, externalExport = true, externalImport = true })
+	RP.io.saveTable = function() error('disk full') end
+	RP.io.readFile = function() error('no io') end
+	RP.observe(d.redPicture, { id = 1, category = 'ground', pos = { x = 0, z = 0 } }, 1000)
+	d:_redPictureConsolidate(1000)
+	assert(d.redPicture.zoneIntel.Alpha)
+	RP.io.savesDir = function() return nil end
+	d:_redPictureConsolidate(1010)
+	assert(#spy.saves == 0)
+end)
+
+test('S9: applyAdjustments applies whitelisted numbers clamped; switches, unknown keys and non-numbers ignored', function()
+	local RP = freshCore(nil)
+	local cfg = { enabled = true, detectedPlayers = true, halfLifeSec = 5 }
+	local keys = RP.applyAdjustments(cfg, {
+		enabled = false, detectedPlayers = false, debugMarkers = true, externalImport = false, foo = 3,
+		sensorsPerStep = 12.6, stepSec = 0.1, halfLifeSec = { air = 5, ground = 'x', sam = 1e9 },
+		dropBelow = '0.1', samKnownThreshold = 0 / 0, playerKnownThreshold = 0.5,
+		samPrior = { airbase = -1, default = 0.4 }, samPriorRange = 1e9, readinessPrior = true,
+		shooterErrorDetectedM = 100, shooterErrorUndetectedM = 30000,
+	})
+	assert(table.concat(keys, ',') == 'sensorsPerStep,stepSec,halfLifeSec.air,halfLifeSec.sam,playerKnownThreshold,'
+		.. 'samPrior.airbase,samPrior.default,samPriorRange,shooterErrorDetectedM,shooterErrorUndetectedM', table.concat(keys, ','))
+	assert(cfg.enabled == true and cfg.detectedPlayers == true and cfg.debugMarkers == nil and cfg.foo == nil)
+	assert(cfg.externalImport == nil and cfg.dropBelow == nil and cfg.samKnownThreshold == nil and cfg.readinessPrior == nil)
+	assert(cfg.sensorsPerStep == 13 and cfg.stepSec == 0.5 and cfg.playerKnownThreshold == 0.5)
+	assert(cfg.halfLifeSec.air == 10 and cfg.halfLifeSec.ground == nil and cfg.halfLifeSec.sam == 86400)
+	assert(cfg.samPrior.airbase == 0 and cfg.samPrior.default == 0.4 and cfg.samPriorRange == 150000)
+	assert(cfg.shooterErrorDetectedM == 100 and cfg.shooterErrorUndetectedM == 20000)
+	assert(#RP.applyAdjustments(cfg, 'x') == 0 and #RP.applyAdjustments(nil, { stepSec = 1 }) == 0)
+	for _, range in ipairs(RP.ADJUST_RANGES) do
+		assert(RP.DEFAULTS[range[1]] ~= nil and type(RP.DEFAULTS[range[1]]) ~= 'boolean', range[1])
+	end
+end)
+
+test('S9: loadAdjustText is sandboxed: no globals, os.remove fails safely, bad text yields nil', function()
+	local RP = freshCore({ enabled = true })
+	local t = RP.loadAdjustText('return { stepSec = (os or io or RedFogOfWar or print or getfenv) and 1 or 2 }')
+	assert(t and t.stepSec == 2)
+	t = RP.loadAdjustText('RedPictureAdjust = { stepSec = 3 }')
+	assert(t and t.stepSec == 3)
+	local realRemove, called = os.remove, false
+	os.remove = function() called = true end
+	local v, err = RP.loadAdjustText('os.remove("x") return { stepSec = 4 }')
+	os.remove = realRemove
+	assert(v == nil and type(err) == 'string' and called == false)
+	for _, bad in ipairs({ 'return {', 'return 5', 'error("boom")', string.dump(function() return {} end) }) do
+		assert(RP.loadAdjustText(bad) == nil, bad)
+	end
+	assert(RP.loadAdjustText(nil) == nil)
+end)
+
+test('S9: externalImport applies the file to the live RedFogOfWar, renames it, and logs the keys', function()
+	local cfg = { enabled = true, externalImport = true, detectedPlayers = true }
+	local d, RP, env, spy, files = fileWorld(cfg, { [ADJUST] =
+		'return { halfLifeSec = { air = 90 }, samPrior = { default = 0.4 }, enabled = false, detectedPlayers = false }' })
+	d:_redPictureImportAdjust(); d:_redPictureConsolidate(1000)
+	local live = env.RedFogOfWar
+	assert(live.enabled == true and live.detectedPlayers == true and live.halfLifeSec.air == 90)
+	assert(RP.config('halfLifeSec').air == 90 and RP.config('halfLifeSec').ground == 900 and RP.config('samPrior').default == 0.4)
+	assert(#spy.renames == 1 and spy.renames[1][1] == ADJUST and spy.renames[1][2] == CONSUMED)
+	assert(files[ADJUST] == nil and files[CONSUMED] and #spy.saves == 0)
+	assert(spy.logs[#spy.logs]:find('halfLifeSec.air, samPrior.default', 1, true))
+	live.halfLifeSec.air = 200
+	d:_redPictureImportAdjust(); d:_redPictureConsolidate(1030)
+	assert(live.halfLifeSec.air == 200 and #spy.renames == 1)
+end)
+
+test('S9: a file that cannot be renamed is removed; if both fail it is still never applied twice', function()
+	local d, _, env, spy, files = fileWorld({ enabled = true, externalImport = true }, { [ADJUST] = 'return { stepSec = 2 }' })
+	spy.renameFails = true
+	d:_redPictureImportAdjust(); d:_redPictureConsolidate(1000)
+	assert(env.RedFogOfWar.stepSec == 2 and files[ADJUST] == nil and spy.removes[#spy.removes] == ADJUST)
+	local d2, _, env2, spy2, files2 = fileWorld({ enabled = true, externalImport = true }, { [ADJUST] = 'return { stepSec = 2 }' })
+	spy2.renameFails, spy2.removeFails = true, true
+	d2:_redPictureImportAdjust(); d2:_redPictureConsolidate(1000)
+	assert(env2.RedFogOfWar.stepSec == 2 and files2[ADJUST])
+	env2.RedFogOfWar.stepSec = 7
+	d2:_redPictureImportAdjust(); d2:_redPictureConsolidate(1030)
+	assert(env2.RedFogOfWar.stepSec == 7)
+end)
+
+test('S9: a malformed adjust file changes nothing, stays in place and is logged once', function()
+	for _, text in ipairs({ 'return {', 'os.remove("x")', 'return "nope"' }) do
+		local d, _, env, spy, files = fileWorld({ enabled = true, externalImport = true, debugMarkers = true }, { [ADJUST] = text })
+		local before = snapshotCfg(env.RedFogOfWar)
+		d:_redPictureImportAdjust(); d:_redPictureConsolidate(1000)
+		d:_redPictureImportAdjust(); d:_redPictureConsolidate(1030)
+		assert(sameCfg(before, env.RedFogOfWar), text)
+		assert(files[ADJUST] == text and #spy.renames == 0 and #spy.removes == 0 and #spy.logs == 1, text)
+	end
+end)
+
+test('S2/S9: with a file switch off, master off, PvP or BLUE no file is read or written', function()
+	local cases = {
+		{ cfg = { enabled = true, detectedPlayers = true } },
+		{ cfg = { enabled = false, externalExport = true, externalImport = true } },
+		{ cfg = { enabled = true, externalExport = 1, externalImport = 'true', detectedPlayers = true } },
+		{ cfg = { enabled = true, externalExport = true, externalImport = true }, pvp = true },
+		{ cfg = { enabled = true, externalExport = true, externalImport = true }, side = 2 },
+	}
+	for i, case in ipairs(cases) do
+		local d, _, env, spy = fileWorld(case.cfg, { [ADJUST] = 'return { stepSec = 2 }' }, case.pvp)
+		if case.side then d.side = case.side end
+		local before = snapshotCfg(env.RedFogOfWar)
+		d:_redPictureImportAdjust(); d:_redPictureConsolidate(1000)
+		assert(d:_redPictureExport(1000) == false and d:_redPictureImportAdjust() == nil, 'case ' .. i)
+		assert(#spy.reads == 0 and #spy.saves == 0 and #spy.renames == 0 and #spy.removes == 0, 'case ' .. i)
+		assert(sameCfg(before, env.RedFogOfWar), 'case ' .. i)
+	end
+end)
+
+test('S9 B1: the RED tick imports adjustments before (and without) a picture', function()
+	local src = readFile(zcPath)
+	local i = src:find('self:_redPictureImportAdjust() -- no-op unless externalImport is on; needs no picture', 1, true)
+	local j = src:find('if self.redPicture then self:_redPictureConsolidate(now) end', 1, true)
+	assert(i and j and i < j, 'import must run in the tick before the picture check')
+end)
+
+test('S9 probe: sandbox exposes only string methods; no metatables, loaders or env', function()
+	local RP = freshCore({ enabled = true })
+	local t = RP.loadAdjustText('return { stepSec = (getmetatable or setmetatable or loadstring or load or getfenv or newproxy or debug or string) and 9 or 2, sensorsPerStep = ("x"):rep(2) == "xx" and 3 or 4 }')
+	assert(t and t.stepSec == 2 and t.sensorsPerStep == 3)
+	assert(RP.loadAdjustText('local b = ("").dump(function() end) return loadstring(b)()') == nil)
+	assert(RP.loadAdjustText('return setmetatable({}, {__index=function() end})') == nil)
+	assert(RP.loadAdjustText(string.rep(' ', 70000) .. 'return {}') == nil) -- size limit
+	assert(RP.loadAdjustText('while true do end') == nil) -- instruction budget
+	local v, err = RP.loadAdjustText('error({})')
+	assert(v == nil and type(err) == 'string')
+end)
+
+test('S9 probe: +/-inf clamp to range ends, NaN ignored', function()
+	local RP = freshCore(nil)
+	local cfg = {}
+	RP.applyAdjustments(cfg, RP.loadAdjustText('return { stepSec = 1/0, samPriorRange = -1/0, dropBelow = 0/0 }'))
+	assert(cfg.stepSec == 30 and cfg.samPriorRange == 1000 and cfg.dropBelow == nil)
 end)
 
 print(string.format('%d passed, %d failed', passed, failed))
