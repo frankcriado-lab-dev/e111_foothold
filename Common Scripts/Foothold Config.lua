@@ -458,6 +458,7 @@ RedFogOfWar = {
     halfLifeSec = { air = 120, ground = 900, sam = 3600 }, -- memory half-life per contact kind
     dropBelow = 0.05,          -- forget a contact below this confidence
     samKnownThreshold = 0.3,   -- a remembered radar counts as known above this confidence
+    playerKnownThreshold = 0.3, -- detectedPlayers: a remembered player aircraft counts as known above this confidence
     samPrior = { airbase = 0.6, default = 0.3 }, -- chance an unseen zone is assumed SAM-defended
     samPriorRange = 25000,     -- metres, assumed threat range of an unseen zone
     readinessPrior = 0.6,      -- assumed readiness when no zone has been observed

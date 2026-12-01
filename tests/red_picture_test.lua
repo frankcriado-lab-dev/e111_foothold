@@ -289,7 +289,7 @@ local function unitStub(o)
 	o.getDesc = function() return { category = o.unitCategory } end
 	o.hasAttribute = function(_, attr) return (o.attrs or {})[attr] == true end
 	o.getPlayerName = function() return o.player end
-	o.getPoint = function() return { x = o.x, y = 0, z = o.z } end
+	o.getPoint = function() return { x = o.x, y = o.y or 0, z = o.z } end
 	o.getTypeName = function() return o.typeName end
 	return o
 end
@@ -298,7 +298,7 @@ local function directorWorld(config, pvp)
 	local RP, env = freshCore(config)
 	local scheduled, marks, removed = {}, {}, {}
 	local clock = 1000
-	local blueF16 = unitStub({ id_ = 11, coalition = 2, unitCategory = 0, typeName = 'F-16C', player = 'Viper', x = 100, z = 100 })
+	local blueF16 = unitStub({ id_ = 11, coalition = 2, unitCategory = 0, typeName = 'F-16C', player = 'Viper', x = 100, y = 3000, z = 100 })
 	local blueSam = unitStub({ id_ = 12, coalition = 2, unitCategory = 2, typeName = 'Hawk sr', attrs = { ['SAM SR'] = true }, x = 10, z = 0 })
 	local redTank = unitStub({ id_ = 13, coalition = 1, unitCategory = 2, typeName = 'T-72', x = 0, z = 0 })
 	local deadTruck = unitStub({ id_ = 14, coalition = 2, unitCategory = 2, typeName = 'Truck', alive = false, x = 0, z = 0 })
@@ -325,13 +325,15 @@ local function directorWorld(config, pvp)
 	local blueZone = { zone = 'Alpha', side = 2, active = true, _cz = { point = { x = 0, z = 0 }, radius = 1000 } }
 	local redZone = { zone = 'Red', side = 1, active = true, _cz = { point = { x = 0, z = 0 }, radius = 1000 } }
 	env.CustomZone = { getByName = function() return nil end }
-	env.Director = {}
+	env.Director = { instancesBySide = {} }
+	function env.Director:getForSide(side) return self.instancesBySide[side] end
 	loadBlock(zcPath, '-- RED_PICTURE_DIRECTOR_BEGIN', '-- RED_PICTURE_DIRECTOR_END', env)
 	local director = setmetatable({
 		side = 1, config = { enabled = true }, battleCommander = { zones = { blueZone, redZone } },
 		_log = function() end,
 	}, { __index = env.Director })
-	return director, scheduled, marks, removed, RP
+	env.Director.instancesBySide[1] = director
+	return director, scheduled, marks, removed, RP, env
 end
 
 test('S2: with switches off the Director starts no ingest and keeps no picture', function()
@@ -386,6 +388,145 @@ test('ingest stops when the switches are turned off at runtime', function()
 	local env = getfenv(scheduled[1].fn)
 	env.RedFogOfWar.enabled = false
 	assert(scheduled[1].fn(scheduled[1].arg, 1001) == nil)
+end)
+
+-- Slice 3 (S5): detectedPlayers.
+test('playerSnapshot lists fresh player aircraft with live objects in the getPlayerSnapshot shape', function()
+	local RP = freshCore(nil)
+	local pic = RP.new()
+	local jet, helo = { id_ = 1 }, { id_ = 2 }
+	RP.observe(pic, { id = 2, category = 'air', typeName = 'UH-1H', isPlayer = true, playerName = 'Huey',
+		unitCategory = 1, pos = { x = 4, y = 5, z = 6 }, object = helo }, 100)
+	RP.observe(pic, { id = 1, category = 'air', typeName = 'F-16C', isPlayer = true, playerName = 'Viper',
+		unitCategory = 0, pos = { x = 1, y = 2, z = 3 }, object = jet }, 100)
+	local snap = RP.playerSnapshot(pic, 2, 100)
+	assert(snap.side == 2 and snap.builtAt == 100 and #snap.rows == 2)
+	local r = snap.rows[1]
+	assert(r.unit == jet and r.playerName == 'Viper' and r.unitType == 'F-16C' and r.category == 0)
+	assert(r.isAirplane == true and r.isHelicopter == false and near(r.confidence, 1))
+	assert(r.point.x == 1 and r.point.y == 2 and r.point.z == 3)
+	assert(snap.rows[2].unit == helo and snap.rows[2].isHelicopter == true and snap.rows[2].isAirplane == false)
+	assert(snap.byUnitId[1] == r and snap.byUnitId[2] == snap.rows[2])
+	-- last known position: the row does not move until the track is observed again
+	assert(RP.playerSnapshot(pic, 2, 130).rows[1].point.x == 1)
+end)
+
+test('playerSnapshot excludes stale, non-player, ground and object-less tracks', function()
+	local RP = freshCore(nil)
+	local pic = RP.new()
+	RP.observe(pic, { id = 'ai', category = 'air', unitCategory = 0, pos = { x = 0, z = 0 }, object = {} }, 0)
+	RP.observe(pic, { id = 'gnd', category = 'ground', isPlayer = true, unitCategory = 2, pos = { x = 0, z = 0 }, object = {} }, 0)
+	RP.observe(pic, { id = 'noobj', category = 'air', isPlayer = true, unitCategory = 0, pos = { x = 0, z = 0 } }, 0)
+	RP.observe(pic, { id = 'old', category = 'air', isPlayer = true, unitCategory = 0, pos = { x = 0, z = 0 }, object = {} }, 0)
+	-- air half-life 120 s: conf(200) ~ 0.315 >= 0.3, conf(240) = 0.25 < 0.3
+	local snap = RP.playerSnapshot(pic, 2, 200)
+	assert(#snap.rows == 1 and snap.byUnitId.old == snap.rows[1])
+	snap = RP.playerSnapshot(pic, 2, 240)
+	assert(#snap.rows == 0 and next(snap.byUnitId) == nil)
+	assert(#freshCore({ playerKnownThreshold = 0.2 }).playerSnapshot(pic, 2, 240).rows == 1)
+	assert(#RP.playerSnapshot(nil, 2, 0).rows == 0)
+end)
+
+local function snapshotSpy()
+	local sentinel, calls = {}, {}
+	local bc = { getPlayerSnapshot = function(self, side, now)
+		calls[#calls + 1] = { self = self, side = side, now = now }
+		return sentinel
+	end }
+	return bc, sentinel, calls
+end
+
+test('S2: redPicturePlayerSnapshot returns getPlayerSnapshot unchanged unless the gate is on', function()
+	local cases = {
+		{ cfg = { enabled = true, debugMarkers = true } },                -- detectedPlayers off
+		{ cfg = { enabled = false, detectedPlayers = true } },            -- master off
+		{ cfg = { enabled = true, detectedPlayers = true }, pvp = true },
+		{ cfg = { enabled = true, detectedPlayers = true }, noDirector = true },
+		{ cfg = { enabled = true, detectedPlayers = true }, noPicture = true },
+		{ cfg = { enabled = true, detectedPlayers = true }, side = 1 },   -- RED players are not fogged
+	}
+	for i, case in ipairs(cases) do
+		local director, _, _, _, RP, env = directorWorld(case.cfg, case.pvp)
+		if not case.noPicture then
+			director.redPicture = RP.new()
+			RP.observe(director.redPicture, { id = 11, category = 'air', isPlayer = true, unitCategory = 0,
+				pos = { x = 0, z = 0 }, object = { isExist = function() return true end } }, 1000)
+		end
+		if case.noDirector then env.Director.instancesBySide = {} end
+		local bc, sentinel, calls = snapshotSpy()
+		local side = case.side or 2
+		assert(env.redPicturePlayerSnapshot(bc, side, 1000) == sentinel, 'case ' .. i)
+		assert(#calls == 1 and calls[1].self == bc and calls[1].side == side and calls[1].now == 1000, 'case ' .. i)
+		assert(env.redPicturePlayerSnapshot(bc, side) == sentinel and calls[2].now == nil, 'case ' .. i)
+	end
+end)
+
+test('redPicturePlayerSnapshot reads detected BLUE players when the gate is on', function()
+	local director, scheduled, _, _, _, env = directorWorld({ enabled = true, detectedPlayers = true })
+	director:_redPictureStartIngest()
+	scheduled[1].fn(scheduled[1].arg, 1001)
+	local bc, _, calls = snapshotSpy()
+	local snap = env.redPicturePlayerSnapshot(bc, 2, 1000)
+	assert(#calls == 0 and snap.side == 2 and #snap.rows == 1)
+	local r = snap.rows[1]
+	assert(r.unit == director.redPicture.tracks[11].object and r.playerName == 'Viper' and r.unitType == 'F-16C')
+	assert(r.isAirplane == true and r.point.x == 100 and r.point.y == 3000 and r.point.z == 100)
+	assert(snap.byUnitId[11] == r)
+end)
+
+test('redPicturePlayerSnapshot skips rows whose DCS object no longer exists', function()
+	local director, scheduled, _, _, RP, env = directorWorld({ enabled = true, detectedPlayers = true })
+	director:_redPictureStartIngest()
+	scheduled[1].fn(scheduled[1].arg, 1001)
+	RP.observe(director.redPicture, { id = 99, category = 'air', isPlayer = true, unitCategory = 0,
+		pos = { x = 0, z = 0 }, object = { isExist = function() error('gone') end } }, 1000)
+	director.redPicture.tracks[11].object.alive = false
+	local bc = snapshotSpy()
+	local snap = env.redPicturePlayerSnapshot(bc, 2, 1000)
+	assert(#snap.rows == 0 and next(snap.byUnitId) == nil)
+end)
+
+-- T3 C1: frontline activity source and the PvE reader of frontline scores.
+local function c1World(cfg, pvp, withPicture)
+	local director, scheduled, _, _, RP, env = directorWorld(cfg, pvp)
+	if withPicture then
+		director.redPicture = RP.new()
+		RP.observe(director.redPicture, { id = 11, category = 'air', isPlayer = true, unitCategory = 0,
+			pos = { x = 0, z = 0 }, object = { isExist = function() return true end } }, 1000)
+	end
+	local bc, sentinel, calls = snapshotSpy()
+	director.battleCommander.getPlayerSnapshot = bc.getPlayerSnapshot
+	local blue = setmetatable({ side = 2, battleCommander = director.battleCommander }, { __index = env.Director })
+	return director, blue, sentinel, calls, env
+end
+
+test('S2: C1 keeps ground truth and the RED pressure director unless RED reads detected players', function()
+	local cases = {
+		{ cfg = { enabled = true, debugMarkers = true }, pic = true },
+		{ cfg = { enabled = false, detectedPlayers = true }, pic = true },
+		{ cfg = { enabled = true, detectedPlayers = true }, pvp = true, pic = true },
+		{ cfg = { enabled = true, detectedPlayers = true }, pic = false },
+	}
+	for i, case in ipairs(cases) do
+		local red, blue, sentinel, calls = c1World(case.cfg, case.pvp, case.pic)
+		assert(red:_redPictureFrontlineUsesPicture() == false and blue:_redPictureFrontlineUsesPicture() == false, 'case ' .. i)
+		assert(red:_redPictureFrontlinePlayers(2, 1000, false) == sentinel and calls[1].side == 2 and calls[1].now == 1000)
+		assert(red:_redPicturePressureDirector() == red and blue:_redPicturePressureDirector() == red, 'case ' .. i)
+	end
+	local _, blue, _, _, env = c1World({ enabled = true, detectedPlayers = true }, false, true)
+	env.Director.instancesBySide = {}
+	assert(blue:_redPicturePressureDirector() == blue) -- no RED Director: `or self`, as before
+end)
+
+test('C1: RED reads detected players; BLUE reads its own ground-truth scores', function()
+	local red, blue, sentinel, calls = c1World({ enabled = true, detectedPlayers = true }, false, true)
+	assert(red:_redPictureFrontlineUsesPicture() == true)
+	assert(blue:_redPictureFrontlineUsesPicture() == false)
+	local snap = red:_redPictureFrontlinePlayers(2, 1000, true)
+	assert(snap ~= sentinel and #snap.rows == 1 and snap.byUnitId[11] == snap.rows[1] and #calls == 0)
+	assert(blue:_redPictureFrontlinePlayers(2, 1000, false) == sentinel and #calls == 1)
+	assert(red:_redPicturePressureDirector() == red)
+	assert(blue:_redPicturePressureDirector() == blue)
 end)
 
 print(string.format('%d passed, %d failed', passed, failed))

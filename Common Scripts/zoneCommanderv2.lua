@@ -31702,7 +31702,7 @@ function BattleCommander:_redReactiveBuildPressureByPlayers()
 	end
 
 	local pressureZones
-	local bluePlayers = self:getPlayerSnapshot(coalition.side.BLUE).rows
+	local bluePlayers = redPicturePlayerSnapshot(self, coalition.side.BLUE).rows
 	for _, player in ipairs(bluePlayers) do
 		local point = player.point
 		local occupiedZone = self:getZoneOfPoint(point)
@@ -71858,6 +71858,7 @@ do
 		halfLifeSec = { air = 120, ground = 900, sam = 3600 },
 		dropBelow = 0.05,
 		samKnownThreshold = 0.3,
+		playerKnownThreshold = 0.3,
 		samPrior = { airbase = 0.6, default = 0.3 },
 		samPriorRange = 25000,
 		readinessPrior = 0.6,
@@ -71930,7 +71931,8 @@ do
 		return batch, i, false
 	end
 
-	-- obs = { id, category = 'air'|'ground'|'sam', pos = {x, z}, typeName?, isPlayer?, sourceKind?, object? }
+	-- obs = { id, category = 'air'|'ground'|'sam', pos = {x, y?, z}, typeName?, isPlayer?, playerName?,
+	--         unitCategory? (DCS Unit.Category), sourceKind?, object? }
 	function RedPicture.observe(pic, obs, now)
 		if type(pic) ~= 'table' or type(obs) ~= 'table' or type(now) ~= 'number' then return nil end
 		local id = obs.id
@@ -71947,7 +71949,10 @@ do
 		if type(obs.typeName) == 'string' then track.typeName = obs.typeName end
 		if type(obs.sourceKind) == 'string' then track.sourceKind = obs.sourceKind end
 		if obs.object ~= nil then track.object = obs.object end
+		if type(obs.playerName) == 'string' then track.playerName = obs.playerName end
+		if type(obs.unitCategory) == 'number' then track.unitCategory = obs.unitCategory end
 		track.x, track.z = pos.x, pos.z
+		if type(pos.y) == 'number' then track.y = pos.y end
 		track.isPlayer = obs.isPlayer == true
 		track.lastSeen = now
 		return track
@@ -72082,6 +72087,39 @@ do
 		if not intel or type(intel.observedReadiness) ~= 'number' then return prior end
 		local conf = RedPicture.zoneConfidence(pic, zoneName, now)
 		return conf * intel.observedReadiness + (1 - conf) * prior
+	end
+
+	-- Same shape as BattleCommander:getPlayerSnapshot(side, now): { side, builtAt, rows, byUnitId }, row =
+	-- { unit, playerName, unitType, category, isAirplane, isHelicopter, point = {x, y, z}, confidence }.
+	-- Only remembered 'air' player tracks with an object reference and conf >= playerKnownThreshold, at their
+	-- last known position. Rows are sorted by id so the result does not depend on table order.
+	function RedPicture.playerSnapshot(pic, side, now)
+		local rows, byUnitId = {}, {}
+		local snapshot = { side = side, builtAt = now, rows = rows, byUnitId = byUnitId }
+		if type(pic) ~= 'table' or type(pic.tracks) ~= 'table' or type(now) ~= 'number' then return snapshot end
+		local halfLife = RedPicture.config('halfLifeSec')
+		local threshold = RedPicture.config('playerKnownThreshold')
+		local ids = {}
+		for id, track in pairs(pic.tracks) do
+			if track.isPlayer == true and track.category == 'air' and track.object ~= nil
+				and RedPicture.confidence(track, now, halfLife) >= threshold then
+				ids[#ids + 1] = id
+			end
+		end
+		table.sort(ids, function(a, b) return tostring(a) < tostring(b) end)
+		for _, id in ipairs(ids) do
+			local track = pic.tracks[id]
+			local row = {
+				unit = track.object, playerName = track.playerName, unitType = track.typeName,
+				category = track.unitCategory,
+				isAirplane = track.unitCategory == 0, isHelicopter = track.unitCategory == 1,
+				point = { x = track.x, y = track.y or 0, z = track.z },
+				confidence = RedPicture.confidence(track, now, halfLife),
+			}
+			rows[#rows + 1] = row
+			byUnitId[id] = row
+		end
+		return snapshot
 	end
 
 	-- Saved times are ages, because mission time restarts on reload. Object references are not saved.
@@ -76921,7 +76959,8 @@ do
 			targetStateGeneration = self.battleCommander._capTargetStateGeneration
 		end
 		local cached = self.playerFrontlineActivityCache[cacheKey]
-		if cached and now - cached.builtAt <= 15
+		local usePicture = not ownGuidance and self:_redPictureFrontlineUsesPicture()
+		if cached and now - cached.builtAt <= 15 and (cached.redPicture == true) == usePicture
 			and (not ownGuidance or (cached.cohortGeneration == cohortGeneration
 				and cached.targetStateGeneration == targetStateGeneration)) then
 			return cached.scores, cached.airThreatScores
@@ -77102,7 +77141,7 @@ do
 				fighterThreat and airThreatScores or nil
 			)
 		end
-		local bluePlayerUnits = self.battleCommander:getPlayerSnapshot(friendlySide, now).rows
+		local bluePlayerUnits = self:_redPictureFrontlinePlayers(friendlySide, now, usePicture).rows
 		local seenAircraft = ownGuidance and {} or nil
 		for _, player in ipairs(bluePlayerUnits) do
 			local unitType = player.unitType
@@ -77203,6 +77242,7 @@ do
 			scores = scores,
 			airThreatScores = airThreatScores,
 			signature = table.concat(scoreSignatureParts, ','),
+			redPicture = usePicture or nil,
 			readiness = readiness,
 		}
 		if ownGuidance then
@@ -77610,7 +77650,7 @@ do
 			playerScores = pressureDirector:_playerFrontlineActivityScores(now, false, 'ownGuidance')
 			activityCache = pressureDirector.playerFrontlineActivityCache.ownCombat
 		else
-			pressureDirector = Director:getForSide(coalition.side.RED) or self
+			pressureDirector = self:_redPicturePressureDirector()
 			playerScores = pressureDirector:_playerFrontlineActivityScores(now, false)
 			activityCache = pressureDirector.playerFrontlineActivityCache
 				and pressureDirector.playerFrontlineActivityCache.combat
@@ -79939,7 +79979,7 @@ do
 		end
 
 		if not pvpEnabled then
-			local pressureDirector = knownPressureDirector or Director:getForSide(coalition.side.RED) or self
+			local pressureDirector = knownPressureDirector or self:_redPicturePressureDirector()
 			pressureDirector:_playerFrontlineActivityScores(now, false)
 			parts[#parts + 1] = pressureDirector.playerFrontlineActivityCache.combat.signature
 		end
@@ -79997,7 +80037,7 @@ do
 			playerScores = pressureDirector:_playerFrontlineActivityScores(now, false, 'ownGuidance')
 			activityCache = pressureDirector.playerFrontlineActivityCache.ownCombat
 		else
-			pressureDirector = Director:getForSide(coalition.side.RED) or self
+			pressureDirector = self:_redPicturePressureDirector()
 			activityCache = pressureDirector.playerFrontlineActivityCache
 				and pressureDirector.playerFrontlineActivityCache.combat
 		end
@@ -94526,7 +94566,59 @@ do
 		if not category then return nil end
 		local playerName = object.getPlayerName and object:getPlayerName() or nil
 		return { id = object.id_, category = category, pos = object:getPoint(), typeName = object:getTypeName(),
-			isPlayer = playerName ~= nil, sourceKind = 'sensor', object = object }
+			isPlayer = playerName ~= nil, playerName = playerName, unitCategory = desc and desc.category,
+			sourceKind = 'sensor', object = object }
+	end
+
+	-- detectedPlayers gate (S5): the BLUE players the RED picture knows, when the RED Director is active (PvE)
+	-- and detectedPlayers is on; rows whose DCS object no longer exists are skipped. In every other case this
+	-- returns exactly battleCommander:getPlayerSnapshot(side, now).
+	function Director:_redPictureDetectsPlayers()
+		return RedPicture.isEnabled('detectedPlayers') and self.redPicture ~= nil and self:_redPictureActive() or false
+	end
+
+	-- C1 (_playerFrontlineActivityScores): only the RED Director outside own guidance reads detected players.
+	function Director:_redPictureFrontlineUsesPicture()
+		return self.side == coalition.side.RED and self:_redPictureDetectsPlayers()
+	end
+
+	function Director:_redPictureFrontlinePlayers(friendlySide, now, usePicture)
+		if usePicture then return redPicturePlayerSnapshot(self.battleCommander, friendlySide, now) end
+		return self.battleCommander:getPlayerSnapshot(friendlySide, now)
+	end
+
+	-- PvE readers of frontline scores use the RED Director's (ground truth today). While RED reads detected
+	-- players, a BLUE Director reads its own scores instead, so BLUE keeps ground truth.
+	function Director:_redPicturePressureDirector()
+		local red = Director:getForSide(coalition.side.RED)
+		if self.side ~= coalition.side.RED and RedPicture.isEnabled('detectedPlayers')
+			and red and red:_redPictureDetectsPlayers() then
+			return self
+		end
+		return red or self
+	end
+
+	function redPicturePlayerSnapshot(battleCommander, side, now)
+		local director = side == coalition.side.BLUE and RedPicture.isEnabled('detectedPlayers')
+			and Director:getForSide(coalition.side.RED) or nil
+		if not director or not director:_redPictureDetectsPlayers() then
+			return battleCommander:getPlayerSnapshot(side, now)
+		end
+		local snapshot = RedPicture.playerSnapshot(director.redPicture, side, now or timer.getAbsTime())
+		local dead = {}
+		for id, row in pairs(snapshot.byUnitId) do
+			local ok, exists = pcall(function() return row.unit:isExist() end)
+			if not (ok and exists) then
+				snapshot.byUnitId[id] = nil
+				dead[row] = true
+			end
+		end
+		local rows = {}
+		for _, row in ipairs(snapshot.rows) do
+			if not dead[row] then rows[#rows + 1] = row end
+		end
+		snapshot.rows = rows
+		return snapshot
 	end
 
 	function Director:_redPictureIngestStep(scheduleTime)

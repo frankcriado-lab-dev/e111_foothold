@@ -177,15 +177,17 @@ BLUE, PvP and the mission board keep today's code paths byte-for-byte.
 
 | Site | Change |
 |---|---|
-| `_playerFrontlineActivityScores` (76785) | when gated, read `RedPicture:playerSnapshot()` instead of `getPlayerSnapshot`; same return shape *(verify shape at 61226)* |
-| RedReactive `_redReactiveBuildPressureByPlayers` (31694) | same swap (RED-only system) |
+| `_playerFrontlineActivityScores` (76785) | when gated, read `RedPicture:playerSnapshot()` instead of `getPlayerSnapshot`; same return shape (verified, T3: `BattleCommander:getPlayerSnapshot(side, now)` returns `{ side, builtAt, rows, byUnitId }`, row `{ unit, playerName, unitType, category, isAirplane, isHelicopter, point }`). **T3 finding:** in PvE the BLUE Director's `_observeRegions` / strategic-shadow code reads the RED Director's C1 result and cache signature (`pressureDirector = Director:getForSide(RED)`), so a swap inside C1 also fogs BLUE. **Done (T3, C1-A):** C1 reads `redPicturePlayerSnapshot` only when `self.side == RED`, not own guidance and the gate is active (`Director:_redPictureDetectsPlayers()`: switch on, PvE, picture exists); the 3 PvE readers use `Director:_redPicturePressureDirector()`, which returns the BLUE Director itself while RED reads detected players (else `getForSide(RED) or self`, as before); cache entries carry `redPicture = true` and a hit requires the same gate state |
+| RedReactive `_redReactiveBuildPressureByPlayers` (31694) | swapped in T3 through the gated accessor `redPicturePlayerSnapshot(bc, side, now)` (RED-only system) |
 | `Director:_hasSeadTargets` / `_hasLongRangeSeadTargets` (75330/75340) | when gated (full), answer from `RedPicture:hasSeadTargets(zone, longRange)` |
 | `_samThreatExposure` (80227), route exposure (87414) | when gated (full), use `RedPicture:seadThreatCatalog()` |
 | `_operationTargetReadiness` (89011) | when gated (full), use `RedPicture:zoneReadiness(zone)` |
-| `_capAttackTargetRelevant` (86609) | when gated, use the detected player snapshot |
+| `_capAttackTargetRelevant` (86609) | when gated, use the detected player snapshot. **T3 finding:** `getClosestCapZonesToPlayers` reads no player position; it ranks CAP targets from player spawn anchors (`playerZoneSpawn`) and cached distances. Its only player input is the count `getBluePlayersCount()` (CAP limit). **Decided (T3, C5-A):** unchanged |
 | `Director:update` (between 97012 and 97017) | `RedPicture:consolidate(now)` |
 | Director persistence (`exportPersistence`, 93575; restore via `pendingPersistence`, 96985) | add an optional `redPicture` block; a missing block means an empty picture |
 | `AIEN.lua:15385` | blur when full |
+
+Known gap (T3, C5-A): the BLUE player count (`getBluePlayersCount()`) stays ground truth for RED, so RED still knows how many BLUE players are online and its CAP limit scales with them.
 
 Not in scope (stay ground truth, documented as known gaps): blue AI air through `CapRef`
 and `getActiveBlueAirCombatByTargetzone`, unless C1's swap turns out not to cover their
@@ -216,6 +218,7 @@ RedFogOfWar = {
     halfLifeSec = { air = 120, ground = 900, sam = 3600 },
     dropBelow = 0.05,
     samKnownThreshold = 0.3,
+    playerKnownThreshold = 0.3, -- detectedPlayers (T3)
     samPrior = { airbase = 0.6, default = 0.3 },
     samPriorRange = 25000,     -- metres
     readinessPrior = 0.6,
@@ -315,6 +318,6 @@ Every slice must prove that with its switch `false` the behavior is unchanged (�
 1. ~~Code placement~~ Decided: **A**, inside `zoneCommanderv2.lua` (§6).
 2. ~~Prior values~~ Decided: the defaults in §5 are accepted as the starting point.
 3. ~~Default level~~ Resolved by R1: every switch defaults to `false`; the server owner opts in.
-4. *(unverified)* The return shape of `getPlayerSnapshot` (61226); the direct reads at 81701,
+4. *(unverified)* ~~The return shape of `getPlayerSnapshot` (61226)~~ (verified in T3, §4); the direct reads at 81701,
    83893-83894 and 84890; which side the kill-evidence victim is on (43184); whether the C1
    swap covers the red uses of `CapRef`.
