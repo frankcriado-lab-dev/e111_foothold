@@ -75688,10 +75688,12 @@ do
 	end
 	-- DIRECTOR_BATTLEFIELD_INTELLIGENCE_END
 
+	-- RED_PICTURE_SEAD_SITES_BEGIN
 	function Director:_hasSeadTargets(targetZoneName, forceFresh)
 		if self.side == coalition.side.RED and GlobalSettings.pvpEnabled ~= true then
 			local targetZone = self.battleCommander:getZoneByName(targetZoneName)
 			if targetZone and targetZone.side == coalition.side.BLUE then
+				if self:_redPictureDetectsSams() then return self:_redPictureSamPresent(targetZone, false) end
 				return self.battleCommander:HasRedDirectorSeadTargets(targetZoneName, forceFresh)
 			end
 		end
@@ -75702,6 +75704,7 @@ do
 		if self.side == coalition.side.RED and GlobalSettings.pvpEnabled ~= true then
 			local targetZone = self.battleCommander:getZoneByName(targetZoneName)
 			if targetZone and targetZone.side == coalition.side.BLUE then
+				if self:_redPictureDetectsSams() then return self:_redPictureSamPresent(targetZone, true) end
 				return self.battleCommander:HasRedDirectorLongRangeSeadTargets(
 					targetZoneName,
 					forceFresh
@@ -75710,6 +75713,7 @@ do
 		end
 		return self.battleCommander:HasLongRangeSeadTargets(targetZoneName, forceFresh, true)
 	end
+	-- RED_PICTURE_SEAD_SITES_END
 
 	function Director:_sourceZoneUsable(zone, allowSuspended)
 		return zone and zone.side == self.side and zone.active
@@ -80587,7 +80591,7 @@ do
 		local redDirectorOnly = self.side == coalition.side.RED
 			and defendingSide == coalition.side.BLUE
 			and GlobalSettings.pvpEnabled ~= true
-		local catalog = threatCatalog or self.battleCommander:GetSeadThreatCatalog(
+		local catalog = threatCatalog or self:_redPictureSeadThreatCatalog(
 			defendingSide, redDirectorOnly, true)
 		local row = ZONE_DISTANCES[targetZone.zone] or {}
 		local exactRoute = routeStartPoint and routeEndPoint
@@ -87774,7 +87778,7 @@ do
 										end
 										if planningInventory.enemySeadThreatCatalog == false then
 											planningInventory.enemySeadThreatCatalog =
-												self.battleCommander:GetSeadThreatCatalog(
+												self:_redPictureSeadThreatCatalog(
 													coalition.side.BLUE, GlobalSettings.pvpEnabled ~= true, true)
 										end
 										local exposure = self:_samThreatExposure(
@@ -94693,6 +94697,102 @@ do
 			trigger.action.markToAll(missionMarkId, label, { x = track.x, y = 0, z = track.z }, true)
 			self.redPictureMarkIds[#self.redPictureMarkIds + 1] = missionMarkId
 		end
+	end
+
+	-- detectedSams gate (S6): RED Director, PvE, enabled + detectedSams, picture exists. Strict boolean.
+	function Director:_redPictureDetectsSams()
+		return RedPicture.isEnabled('detectedSams') and self.redPicture ~= nil and self:_redPictureActive() or false
+	end
+
+	-- SEAD facts of a remembered radar from its typeName alone (no DCS object, so it works after a reload).
+	-- Same rules as BattleCommander:HasSeadTargets for the RED Director: only RED_DIRECTOR_SEAD_SENSOR_TYPES
+	-- count; long range = DCS attribute 'LR SAM'; range = SAM_THREAT_RANGE_NM by family, else LR 45 / MR 20 / 15 nm.
+	local redPictureSam = { factsByType = {} }
+	function redPictureSam.radarFacts(typeName)
+		if type(typeName) ~= 'string' or not BattleCommander.RED_DIRECTOR_SEAD_SENSOR_TYPES[typeName] then return nil end
+		local facts = redPictureSam.factsByType[typeName]
+		if facts then return facts end
+		local ok, desc = pcall(function() return Unit and Unit.getDescByName and Unit.getDescByName(typeName) end)
+		local attrs = ok and type(desc) == 'table' and type(desc.attributes) == 'table' and desc.attributes or {}
+		local longRange = attrs['LR SAM'] == true
+		local family = BattleCommander.ClassifySeadThreatFamily(nil, typeName)
+		local rangeNm = family and BattleCommander.SAM_THREAT_RANGE_NM[family] or nil
+		if not rangeNm then
+			rangeNm = longRange and 45 or (attrs['MR SAM'] == true and 20 or 15)
+			family = longRange and 'LR SAM' or (attrs['MR SAM'] == true and 'MR SAM' or 'SR SAM')
+		end
+		facts = { family = family, rangeNm = rangeNm, longRange = longRange }
+		redPictureSam.factsByType[typeName] = facts
+		return facts
+	end
+
+	function redPictureSam.zoneKind(zoneObj)
+		return zoneObj.airbaseName and 'airbase' or 'default'
+	end
+
+	-- C2 answer (S6a) for a BLUE zone: a remembered radar decides (true if one qualifies, else false: RED knows
+	-- what is there); no remembered radar: RedPicture.samAssumed (observed-clear = false, else the prior).
+	function Director:_redPictureSamPresent(targetZone, longRange)
+		local now = timer.getAbsTime()
+		local known = RedPicture.knownRadars(self.redPicture, targetZone.zone, now)
+		if #known > 0 then
+			for _, radar in ipairs(known) do
+				local facts = redPictureSam.radarFacts(radar.typeName)
+				if facts and (not longRange or facts.longRange) then return true end
+			end
+			return false
+		end
+		local assumed = RedPicture.samAssumed(self.redPicture, targetZone.zone, redPictureSam.zoneKind(targetZone), now,
+			self.redPictureRng)
+		return assumed == true
+	end
+
+	-- C3 (S6b): with the gate on, the RED Director's BLUE catalog (redDirectorOnly) comes from the picture, in the
+	-- GetSeadThreatCatalog shape { rows, generation, expireAt }, row { zone, zoneRef, rangeNm, point, families,
+	-- trackingFamilies }: one row per zone with remembered radars (strongest radar's range and position), or one
+	-- virtual row of samPriorRange at the zone center when samAssumed answers true from the prior.
+	-- Otherwise this returns exactly battleCommander:GetSeadThreatCatalog(defendingSide, redDirectorOnly, excl).
+	function Director:_redPictureSeadThreatCatalog(defendingSide, redDirectorOnly, excludeGunOnlyAAA)
+		if not (redDirectorOnly and defendingSide == coalition.side.BLUE and self:_redPictureDetectsSams()) then
+			return self.battleCommander:GetSeadThreatCatalog(defendingSide, redDirectorOnly, excludeGunOnlyAAA)
+		end
+		local now = timer.getAbsTime()
+		local generation = self.battleCommander._capTargetStateGeneration or 0
+		local cached = self.redPictureSeadCatalog
+		if cached and cached.expireAt > now and cached.generation == generation then return cached end
+		local pic, rows = self.redPicture, {}
+		local priorRangeNm = RedPicture.config('samPriorRange') / 1852
+		for _, zoneObj in ipairs(self.battleCommander.zones or {}) do
+			if zoneObj.side == coalition.side.BLUE and zoneObj.active
+				and (not zoneObj.suspended or zoneObj._idleSuspended) and not zoneObj.isHidden then
+				local known = RedPicture.knownRadars(pic, zoneObj.zone, now)
+				local families, best = {}, nil
+				for _, radar in ipairs(known) do
+					local facts = redPictureSam.radarFacts(radar.typeName)
+					if facts then
+						families[facts.family] = math.max(families[facts.family] or 0, facts.rangeNm)
+						if not best or facts.rangeNm > best.rangeNm then
+							best = { rangeNm = facts.rangeNm, point = { x = radar.x, z = radar.z } }
+						end
+					end
+				end
+				if #known == 0 then
+					local assumed, source = RedPicture.samAssumed(pic, zoneObj.zone, redPictureSam.zoneKind(zoneObj), now,
+						self.redPictureRng)
+					if assumed == true and source == 'prior' then
+						families = { ['RedPicture prior'] = priorRangeNm }
+						best = { rangeNm = priorRangeNm, point = zoneObj._cz and zoneObj._cz.point or nil }
+					end
+				end
+				if best then
+					rows[#rows + 1] = { zone = zoneObj.zone, zoneRef = zoneObj, rangeNm = best.rangeNm,
+						point = best.point, families = families, trackingFamilies = {} }
+				end
+			end
+		end
+		cached = { rows = rows, generation = generation, expireAt = now + 30 }
+		self.redPictureSeadCatalog = cached
+		return cached
 	end
 	-- RED_PICTURE_DIRECTOR_END
 

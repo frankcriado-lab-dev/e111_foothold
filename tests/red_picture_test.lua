@@ -560,5 +560,174 @@ test('S5: a player track exactly at playerKnownThreshold is kept', function()
 	assert(#RP.playerSnapshot(pic, 2, 121).rows == 0)
 end)
 
+-- Slice 4a (S6): detectedSams. Loads the real SEAD type tables/classifier and the two C2 Director sites.
+local SAM_ATTRS = {
+	['Hawk sr'] = { ['SAM SR'] = true, ['MR SAM'] = true },
+	['Patriot str'] = { ['SAM SR'] = true, ['SAM TR'] = true, ['LR SAM'] = true },
+}
+
+local function samWorld(cfg, pvp, rngValue)
+	local director, _, _, _, RP, env = directorWorld(cfg, pvp)
+	env.BattleCommander = {}
+	local chunk = assert(loadstring(extract(zcPath, 'BattleCommander.SAM_THREAT_RANGE_NM = {',
+		'function BattleCommander.MergeSeadThreatFacts'), '@seadTables'))
+	setfenv(chunk, env)
+	chunk()
+	loadBlock(zcPath, '-- RED_PICTURE_SEAD_SITES_BEGIN', '-- RED_PICTURE_SEAD_SITES_END', env)
+	env.Unit = { getDescByName = function(t) return { attributes = SAM_ATTRS[t] or {} } end }
+	local bc = director.battleCommander
+	local byName = {}
+	bc.zones = {
+		{ zone = 'Alpha', side = 2, active = true, _cz = { point = { x = 0, z = 0 }, radius = 1000 } },
+		{ zone = 'Bravo', side = 2, active = true, airbaseName = 'Bravo AB', _cz = { point = { x = 50000, z = 0 }, radius = 1000 } },
+		{ zone = 'Red', side = 1, active = true, _cz = { point = { x = 90000, z = 0 }, radius = 1000 } },
+	}
+	for _, z in ipairs(bc.zones) do byName[z.zone] = z end
+	bc.getZoneByName = function(_, name) return byName[name] end
+	local calls, sentinels = {}, {}
+	for _, fn in ipairs({ 'HasRedDirectorSeadTargets', 'HasRedDirectorLongRangeSeadTargets', 'HasSeadTargets',
+		'HasLongRangeSeadTargets', 'GetSeadThreatCatalog' }) do
+		sentinels[fn] = { fn = fn }
+		bc[fn] = function(self, ...)
+			calls[#calls + 1] = { fn = fn, self = self, args = { ... }, n = select('#', ...) }
+			return sentinels[fn]
+		end
+	end
+	director.redPicture = RP.new()
+	director.redPictureRng = function() return rngValue or 0.99 end
+	return director, RP, calls, sentinels, env
+end
+
+local SAM_ZONES = { { name = 'Alpha', x = 0, z = 0, radius = 1000 }, { name = 'Bravo', x = 50000, z = 0, radius = 1000 } }
+local SAMS_ON = { enabled = true, detectedSams = true }
+
+test('S6a: a remembered SEAD radar makes the zone a SEAD target; long range only for an LR SAM type', function()
+	local d, RP, calls = samWorld(SAMS_ON)
+	RP.observe(d.redPicture, { id = 1, category = 'sam', typeName = 'Hawk sr', pos = { x = 10, z = 0 } }, 1000)
+	RP.rollupZones(d.redPicture, SAM_ZONES, 1000)
+	assert(d:_redPictureDetectsSams() == true)
+	assert(d:_hasSeadTargets('Alpha') == true)
+	assert(d:_hasLongRangeSeadTargets('Alpha') == false) -- Hawk is not 'LR SAM' and RED knows what is there
+	RP.observe(d.redPicture, { id = 2, category = 'sam', typeName = 'Patriot str', pos = { x = 20, z = 0 } }, 1000)
+	RP.rollupZones(d.redPicture, SAM_ZONES, 1000)
+	assert(d:_hasLongRangeSeadTargets('Alpha') == true)
+	assert(#calls == 0, 'ground truth must not be read')
+end)
+
+test('S6a: a recently observed zone with no remembered radar is not a SEAD target', function()
+	local d, RP, calls = samWorld(SAMS_ON, false, 0) -- rng 0 would make the prior true
+	RP.observe(d.redPicture, { id = 1, category = 'ground', typeName = 'M-1 Abrams', pos = { x = 0, z = 0 } }, 1000)
+	RP.rollupZones(d.redPicture, SAM_ZONES, 1000)
+	assert(d:_hasSeadTargets('Alpha') == false and d:_hasLongRangeSeadTargets('Alpha') == false)
+	assert(#calls == 0)
+end)
+
+test('S6a: a never-seen zone answers the samAssumed prior by zone kind (deterministic rng)', function()
+	local d = samWorld(SAMS_ON, false, 0.5)
+	assert(d:_hasSeadTargets('Alpha') == false)          -- default prior 0.3: 0.5 is not < 0.3
+	assert(d:_hasSeadTargets('Bravo') == true)           -- airbase prior 0.6: 0.5 < 0.6
+	assert(d:_hasLongRangeSeadTargets('Bravo') == true)  -- same prior decision, no flicker
+	assert(d.redPicture.samAssumptions.Bravo.assumed == true)
+end)
+
+test('S6: radar classification works from a reloaded typeName (no DCS object)', function()
+	local d, RP = samWorld(SAMS_ON)
+	local pic = RP.new()
+	RP.observe(pic, { id = 7, category = 'sam', typeName = 'Patriot str', pos = { x = 30, z = 40 }, object = {} }, 1000)
+	RP.rollupZones(pic, SAM_ZONES, 1000)
+	d.redPicture = RP.import(RP.export(pic, 1000), 1000)
+	assert(d.redPicture.zoneIntel.Alpha.radars[1].object == nil)
+	assert(d:_hasLongRangeSeadTargets('Alpha') == true)
+	local row = d:_redPictureSeadThreatCatalog(2, true, true).rows[1]
+	assert(row.zone == 'Alpha' and row.rangeNm == 45 and row.families.PATRIOT == 45)
+end)
+
+test('S6b: catalog has the remembered radar at its track position and a virtual prior threat', function()
+	local d, RP, calls = samWorld(SAMS_ON, false, 0) -- Bravo (never seen) assumed defended
+	RP.observe(d.redPicture, { id = 1, category = 'sam', typeName = 'Hawk sr', pos = { x = 10, z = 5 } }, 1000)
+	RP.rollupZones(d.redPicture, SAM_ZONES, 1000)
+	local cat = d:_redPictureSeadThreatCatalog(2, true, true)
+	assert(#calls == 0 and #cat.rows == 2 and cat.generation == 0 and cat.expireAt == 1030)
+	local a, b = cat.rows[1], cat.rows[2]
+	assert(a.zone == 'Alpha' and a.zoneRef == d.battleCommander.zones[1] and a.rangeNm == 15)
+	assert(a.point.x == 10 and a.point.z == 5 and a.families.HAWK == 15 and next(a.trackingFamilies) == nil)
+	assert(b.zone == 'Bravo' and near(b.rangeNm, 25000 / 1852) and b.point == d.battleCommander.zones[2]._cz.point)
+	assert(d:_redPictureSeadThreatCatalog(2, true, true) == cat) -- cached for 30 s like the original
+	local d2 = samWorld(SAMS_ON, false, 0.99) -- prior false: no virtual threat
+	assert(#d2:_redPictureSeadThreatCatalog(2, true, true).rows == 0)
+end)
+
+test('S2: C2/C3 return the original function result unless detectedSams is on for RED PvE', function()
+	local cases = {
+		{ cfg = { enabled = true, detectedPlayers = true } },  -- detectedSams off
+		{ cfg = { enabled = false, detectedSams = true } },    -- master off
+		{ cfg = SAMS_ON, pvp = true },
+		{ cfg = SAMS_ON, side = 2 },                            -- BLUE Director
+		{ cfg = SAMS_ON, noPicture = true },
+	}
+	for i, case in ipairs(cases) do
+		local d, _, calls, s = samWorld(case.cfg, case.pvp, 0)
+		if case.side then d.side = case.side end
+		if case.noPicture then d.redPicture = nil end
+		assert(d:_redPictureDetectsSams() == false, 'case ' .. i)
+		local redPvE = not case.pvp and not case.side
+		local r1 = d:_hasSeadTargets('Alpha', 'ff')
+		local r2 = d:_hasLongRangeSeadTargets('Alpha', 'ff')
+		local r3 = d:_redPictureSeadThreatCatalog(2, 'rdo', 'noaaa')
+		assert(r1 == (redPvE and s.HasRedDirectorSeadTargets or s.HasSeadTargets), 'case ' .. i)
+		assert(r2 == (redPvE and s.HasRedDirectorLongRangeSeadTargets or s.HasLongRangeSeadTargets), 'case ' .. i)
+		assert(r3 == s.GetSeadThreatCatalog, 'case ' .. i)
+		assert(#calls == 3 and calls[1].self == d.battleCommander and calls[1].args[1] == 'Alpha' and calls[1].args[2] == 'ff')
+		if redPvE then
+			assert(calls[1].n == 2 and calls[2].n == 2, 'case ' .. i)
+		else
+			assert(calls[1].n == 3 and calls[1].args[3] == true and calls[2].args[3] == true, 'case ' .. i)
+		end
+		local c = calls[3].args
+		assert(calls[3].n == 3 and c[1] == 2 and c[2] == 'rdo' and c[3] == 'noaaa', 'case ' .. i)
+	end
+	-- gate on: non-BLUE targets and non-redDirectorOnly catalogs keep the original call
+	local d, _, calls, s = samWorld(SAMS_ON)
+	assert(d:_hasSeadTargets('Red') == s.HasSeadTargets and d:_redPictureSeadThreatCatalog(1, false, true) == s.GetSeadThreatCatalog)
+	assert(d:_redPictureSeadThreatCatalog(2, false, true) == s.GetSeadThreatCatalog and #calls == 3)
+end)
+
+test('S6: the two Director C3 sites read the gated catalog (source pin)', function()
+	local src = readFile(zcPath)
+	assert(src:find('local catalog = threatCatalog or self:_redPictureSeadThreatCatalog(\n\t\t\tdefendingSide, redDirectorOnly, true)', 1, true))
+	assert(src:find('self:_redPictureSeadThreatCatalog%(\n%s*coalition%.side%.BLUE, GlobalSettings%.pvpEnabled ~= true, true%)'))
+	local _, directorCatalogCalls = src:gsub('self%.battleCommander:GetSeadThreatCatalog%(', '')
+	assert(directorCatalogCalls == 1, 'only the gated fallback may call GetSeadThreatCatalog directly')
+end)
+
+test('S6a/F1 pin: known non-sensor radar answers false (Q1), never ground truth', function()
+	local d, RP, calls = samWorld(SAMS_ON, false, 0)
+	RP.observe(d.redPicture, { id = 9, category = 'sam', typeName = 'Roland Radar', pos = { x = 0, z = 0 } }, 1000)
+	RP.rollupZones(d.redPicture, SAM_ZONES, 1000)
+	assert(d:_hasSeadTargets('Alpha') == false and #calls == 0)
+	assert(#d:_redPictureSeadThreatCatalog(2, true, true).rows == 1) -- only the Bravo prior row (rng 0)
+end)
+
+test('S6 crash: getDescByName error and nil typeName do not throw', function()
+	local d, RP, _, _, env = samWorld(SAMS_ON)
+	env.Unit = { getDescByName = function() error('unknown type') end }
+	RP.observe(d.redPicture, { id = 1, category = 'sam', typeName = 'NASAMS_Radar_MPQ64F1', pos = { x = 0, z = 0 } }, 1000)
+	RP.observe(d.redPicture, { id = 2, category = 'sam', pos = { x = 5, z = 0 } }, 1000)
+	RP.rollupZones(d.redPicture, SAM_ZONES, 1000)
+	assert(d:_hasSeadTargets('Alpha') == true and d:_hasLongRangeSeadTargets('Alpha') == false)
+	assert(d:_redPictureSeadThreatCatalog(2, true, true).rows[1].rangeNm == 20)
+end)
+
+test('S2 cache: a gated RED catalog is never served to BLUE or to an ungated call', function()
+	local d, _, calls, s, env = samWorld(SAMS_ON, false, 0)
+	local gated = d:_redPictureSeadThreatCatalog(2, true, true)
+	assert(#calls == 0 and gated ~= s.GetSeadThreatCatalog)
+	d.side = 2
+	assert(d:_redPictureSeadThreatCatalog(2, true, true) == s.GetSeadThreatCatalog)
+	d.side = 1
+	env.RedFogOfWar = { enabled = true }
+	assert(d:_redPictureSeadThreatCatalog(2, true, true) == s.GetSeadThreatCatalog and #calls == 2)
+end)
+
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)
