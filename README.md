@@ -34,6 +34,8 @@ Each mission contains a configuration file inside the `.miz`. For the external c
 
 The manager can install the configuration the first time you open it. Select **Import MIZ Config** to read the configuration from the selected `.miz` and copy it to the target Saved Games instance. If this does not work, place the file manually. If both the server and client are installed on the same PC, make sure you select the correct Saved Games instance.
 
+The experimental RED Fog of War option (off by default) is described in [docs/red-fog-of-war.md](docs/red-fog-of-war.md).
+
 <img width="1950" height="1197" alt="image" src="https://github.com/user-attachments/assets/ebe77550-2e8b-4a9d-b378-2a452986dacb" />
 
 ## Downloads

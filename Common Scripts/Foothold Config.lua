@@ -442,27 +442,48 @@ RedReactiveDifficulty   = "medium" -- RED reactive counterpressure difficulty.
 -- remember instead of perfect knowledge. Each feature has its own switch and every switch is off by
 -- default: with enabled = false (or this table removed) the mission behaves exactly as before.
 -- Features take effect only when enabled = true AND their own switch is true.
+-- @gui label="RED Fog of War (experimental)"
 RedFogOfWar = {
+    -- @gui label="Enable RED fog of war (master switch)"
     enabled = false,           -- master switch; false = original behavior
+    -- @gui label="RED reacts to detected players only"
     detectedPlayers = false,   -- RED pressure and CAP decisions use detected players only
+    -- @gui label="RED uses detected SAMs only"
     detectedSams = false,      -- SAM presence/threat uses detection, memory and priors
+    -- @gui label="RED uses detected zone strength only"
     detectedStrength = false,  -- target readiness uses detection, memory and priors
+    -- @gui label="Approximate AIEN shooter position"
     blurAienShooter = false,   -- AIEN shooter position is approximate
+    -- @gui label="Approximate BLUE kill positions"
     blurKillEvidence = false,  -- BLUE kill positions are approximate
+    -- @gui label="Show RED picture F10 markers (debug)"
     debugMarkers = false,      -- F10 markers of the RED picture (admin/debug, no behavior change)
-    externalExport = false,    -- reserved: write the RED picture to Saves (future)
-    externalImport = false,    -- reserved: read tuning adjustments from Saves (future)
+    -- @gui label="Export RED picture to Saves (redpicture.lua)"
+    externalExport = false,    -- write the RED picture to Missions\Saves\redpicture.lua every RED Director tick
+    -- @gui label="Import tuning from Saves (redpicture_adjust.lua)"
+    externalImport = false,    -- read whitelisted tuning keys from Missions\Saves\redpicture_adjust.lua (switches never)
     -- tuning
+    -- @gui label="Sensors polled per step"
     sensorsPerStep = 8,        -- sensors polled per step (CPU bound)
+    -- @gui label="Seconds between sensor steps"
     stepSec = 1,               -- seconds between sensor steps
+    -- @gui label="Memory half-life per contact kind (seconds)"
     halfLifeSec = { air = 120, ground = 900, sam = 3600 }, -- memory half-life per contact kind
+    -- @gui label="Forget contacts below confidence"
     dropBelow = 0.05,          -- forget a contact below this confidence
+    -- @gui label="Known SAM confidence threshold"
     samKnownThreshold = 0.3,   -- a remembered radar counts as known above this confidence
+    -- @gui label="Known player confidence threshold"
     playerKnownThreshold = 0.3, -- detectedPlayers: a remembered player aircraft counts as known above this confidence
+    -- @gui label="Assumed SAM chance of unseen zones"
     samPrior = { airbase = 0.6, default = 0.3 }, -- chance an unseen zone is assumed SAM-defended
+    -- @gui label="Assumed SAM range of unseen zones (metres)"
     samPriorRange = 25000,     -- metres, assumed threat range of an unseen zone
+    -- @gui label="Assumed readiness of unseen zones"
     readinessPrior = 0.6,      -- assumed readiness when no zone has been observed
+    -- @gui label="Shooter position error when detected (metres)"
     shooterErrorDetectedM = 300,
+    -- @gui label="Shooter position error when not detected (metres)"
     shooterErrorUndetectedM = 2000,
 }
 -- RED_FOG_OF_WAR_CONFIG_END
