@@ -729,5 +729,111 @@ test('S2 cache: a gated RED catalog is never served to BLUE or to an ungated cal
 	assert(d:_redPictureSeadThreatCatalog(2, true, true) == s.GetSeadThreatCatalog and #calls == 2)
 end)
 
+-- Slice 4b (S7): detectedStrength. The original C4 is a spy (_operationTargetReadinessTruth).
+local STRENGTH_ON = { enabled = true, detectedStrength = true }
+
+local function strengthWorld(cfg, pvp, truth)
+	local director, _, _, _, RP, env = directorWorld(cfg, pvp)
+	local bc = director.battleCommander
+	local zones = { Alpha = bc.zones[1], Red = bc.zones[2],
+		Bravo = { zone = 'Bravo', side = 2, active = true, _cz = { point = { x = 50000, z = 0 }, radius = 1000 } },
+		Charlie = { zone = 'Charlie', side = 2, active = true, _cz = { point = { x = 90000, z = 0 }, radius = 1000 } } }
+	bc.zones[#bc.zones + 1] = zones.Bravo
+	bc.zones[#bc.zones + 1] = zones.Charlie
+	local calls = {}
+	truth = truth or { 0.4, 7, 10 }
+	director._operationTargetReadinessTruth = function(self, zone, ratioOnly)
+		calls[#calls + 1] = { self = self, zone = zone, ratioOnly = ratioOnly }
+		return truth[1], truth[2], truth[3]
+	end
+	director.redPicture = RP.new()
+	local clock = { now = 1000 }
+	env.timer.getAbsTime = function() return clock.now end
+	return director, RP, calls, zones, clock, truth
+end
+
+local function seeGround(RP, pic, id, x, t)
+	RP.observe(pic, { id = id, category = 'ground', typeName = 'M-1 Abrams', pos = { x = x, z = 0 } }, t)
+end
+
+test('S7: consolidate records ground-truth readiness only for BLUE zones seen this tick', function()
+	local d, RP, calls, zones = strengthWorld(STRENGTH_ON)
+	seeGround(RP, d.redPicture, 1, 0, 1000) -- in Alpha only
+	d:_redPictureConsolidate(1000)
+	assert(#calls == 1 and calls[1].self == d and calls[1].zone == zones.Alpha and calls[1].ratioOnly == true)
+	local intel = d.redPicture.zoneIntel
+	assert(intel.Alpha.observedReadiness == 0.4 and intel.Bravo == nil and intel.Red == nil)
+	d:_redPictureConsolidate(1030) -- nothing new seen: no recording
+	assert(#calls == 1)
+	seeGround(RP, d.redPicture, 2, 50000, 1060) -- Bravo seen; Alpha's track is old
+	d:_redPictureConsolidate(1060)
+	assert(#calls == 2 and calls[2].zone == zones.Bravo and intel.Bravo.observedReadiness == 0.4)
+	local d2, RP2, calls2 = strengthWorld(STRENGTH_ON, false, { nil, nil, 0 }) -- zone without upgrade slots
+	seeGround(RP2, d2.redPicture, 1, 0, 1000)
+	d2:_redPictureConsolidate(1000)
+	assert(#calls2 == 1 and d2.redPicture.zoneIntel.Alpha.observedReadiness == nil)
+end)
+
+test('S7: gated C4 blends observed readiness with the prior (fresh, decayed, never seen)', function()
+	local d, RP, calls, zones, clock = strengthWorld(STRENGTH_ON)
+	assert(d:_redPictureDetectsStrength() == true)
+	local r, b, u = d:_operationTargetReadiness(zones.Charlie) -- nothing observed yet: readinessPrior
+	assert(r == 0.6 and b == 7 and u == 10 and calls[1].ratioOnly == nil)
+	seeGround(RP, d.redPicture, 1, 0, 1000)
+	d:_redPictureConsolidate(1000)
+	assert(d:_operationTargetReadiness(zones.Alpha, true) == 0.4) -- fresh: conf 1
+	clock.now = 1900 -- ground half-life 900: conf 0.5
+	RP.setZoneReadiness(d.redPicture, 'Bravo', 0.8, 1900)
+	assert(near(d:_operationTargetReadiness(zones.Alpha, true), 0.5)) -- 0.5 * 0.4 + 0.5 * mean(0.4, 0.8)
+	assert(near(d:_operationTargetReadiness(zones.Bravo, true), 0.8))
+	assert(near(d:_operationTargetReadiness(zones.Charlie, true), 0.6)) -- never seen: prior = mean observed
+	assert(near(d:_redPictureStrengthRatio(zones.Alpha, 0.99), 0.5))
+	local d2, _, _, z2 = strengthWorld(STRENGTH_ON, false, { nil, 3, 0 })
+	local r2, b2, u2 = d2:_operationTargetReadiness(z2.Alpha)
+	assert(r2 == nil and b2 == 3 and u2 == 0) -- no upgrade slots: original nil kept
+end)
+
+test('S2: C4 returns the original result and records nothing unless detectedStrength is on for RED PvE', function()
+	local cases = {
+		{ cfg = { enabled = true, detectedSams = true } },     -- detectedStrength off
+		{ cfg = { enabled = false, detectedStrength = true } }, -- master off
+		{ cfg = STRENGTH_ON, pvp = true },
+		{ cfg = STRENGTH_ON, side = 2 },                         -- BLUE Director
+		{ cfg = STRENGTH_ON, noPicture = true },
+		{ cfg = STRENGTH_ON, zone = 'Red', gate = true },        -- RED target zone
+	}
+	for i, case in ipairs(cases) do
+		local s1, s3 = {}, {}
+		local d, RP, calls, zones = strengthWorld(case.cfg, case.pvp, { s1, 'built', s3 })
+		if case.side then d.side = case.side end
+		local pic = d.redPicture
+		seeGround(RP, pic, 1, 0, 1000)
+		if case.noPicture then d.redPicture = nil end
+		if not case.gate then
+			d:_redPictureConsolidate(1000)
+			local alpha = pic.zoneIntel.Alpha
+			assert(#calls == 0 and (alpha == nil or alpha.observedReadiness == nil), 'no recording, case ' .. i)
+		end
+		assert(d:_redPictureDetectsStrength() == (case.gate == true), 'case ' .. i)
+		local zone = zones[case.zone or 'Alpha']
+		local n0 = #calls
+		local r, b, u = d:_operationTargetReadiness(zone, 'ro')
+		assert(r == s1 and b == 'built' and u == s3, 'case ' .. i)
+		assert(#calls == n0 + 1 and calls[n0 + 1].self == d and calls[n0 + 1].zone == zone and calls[n0 + 1].ratioOnly == 'ro')
+		assert(d:_redPictureStrengthRatio(zone, 0.33) == 0.33, 'case ' .. i)
+		assert(d:_operationTargetReadiness(nil) == s1, 'case ' .. i)
+	end
+end)
+
+test('S7: one gated C4 entry point; the original is renamed and the result check uses the gated ratio (source pin)', function()
+	local src = readFile(zcPath)
+	local _, wrappers = src:gsub('function Director:_operationTargetReadiness%(', '')
+	local _, truths = src:gsub('function Director:_operationTargetReadinessTruth%(', '')
+	assert(wrappers == 1 and truths == 1)
+	assert(extract(zcPath, '-- RED_PICTURE_DIRECTOR_BEGIN', '-- RED_PICTURE_DIRECTOR_END')
+		:find('function Director:_operationTargetReadiness(targetZone, ratioOnly)', 1, true))
+	assert(src:find('math.min(1, self:_redPictureStrengthRatio(targetZone, strengthRatio)))', 1, true))
+end)
+
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)

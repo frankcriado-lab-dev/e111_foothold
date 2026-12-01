@@ -89375,7 +89375,9 @@ do
 		reserve.fallbackAt = now + math.max(0, tonumber(reserve.fallbackDelaySec) or 0)
 	end
 
-	function Director:_operationTargetReadiness(targetZone, ratioOnly)
+	-- Ground-truth C4 (original Director:_operationTargetReadiness). The public name is the gated wrapper in the
+	-- RED_PICTURE_DIRECTOR block (detectedStrength, S7); with the switch off it returns exactly this result.
+	function Director:_operationTargetReadinessTruth(targetZone, ratioOnly)
 		if not targetZone then return nil, 0, 0 end
 		local builtCount = ratioOnly ~= true and Utils.getTableSize(targetZone.built or {}) or nil
 		local upgradeTotal = tonumber(targetZone._regularSupplyUpgradeTotal)
@@ -89411,7 +89413,7 @@ do
 		local initial = tonumber(operation and operation.roleEvidenceInitialReadiness)
 		if not initial or initial <= 0 then return result end
 		initial = math.max(0, math.min(1, initial))
-		local remaining = math.max(0, math.min(1, strengthRatio))
+		local remaining = math.max(0, math.min(1, self:_redPictureStrengthRatio(targetZone, strengthRatio)))
 		local destroyed = math.max(0, math.min(1, (initial - remaining) / initial))
 		if remaining <= 0.10 and remaining < initial then return 'near-complete' end
 		if destroyed >= 0.25 then return 'partial' end
@@ -94664,7 +94666,7 @@ do
 						radius = 0.5 * math.sqrt((cz.maxX - cz.minX) ^ 2 + (cz.maxZ - cz.minZ) ^ 2)
 					end
 					if type(radius) == 'number' then
-						zones[#zones + 1] = { name = zone.zone, x = cz.point.x, z = cz.point.z, radius = radius }
+						zones[#zones + 1] = { name = zone.zone, x = cz.point.x, z = cz.point.z, radius = radius, ref = zone }
 					end
 				end
 			end
@@ -94677,8 +94679,33 @@ do
 		local pic = self.redPicture
 		if not pic or not self:_redPictureActive() then return end
 		RedPicture.decay(pic, now)
-		RedPicture.rollupZones(pic, self:_redPictureBlueZones(), now)
+		local zones = self:_redPictureBlueZones()
+		local recordStrength = self:_redPictureDetectsStrength()
+		local seenBefore = {}
+		if recordStrength then
+			for _, zone in ipairs(zones) do
+				local intel = pic.zoneIntel[zone.name]
+				seenBefore[zone.name] = intel and intel.lastSeen or false
+			end
+		end
+		RedPicture.rollupZones(pic, zones, now)
+		if recordStrength then self:_redPictureRecordReadiness(zones, seenBefore, now) end
 		self:_redPictureDrawMarkers(now)
+	end
+
+	-- S7 recording: the ground-truth readiness ratio (original C4, never the gated one) is stored only for the
+	-- BLUE zones whose intel lastSeen moved during this consolidate (the picture saw them this tick).
+	function Director:_redPictureRecordReadiness(zones, seenBefore, now)
+		for _, zone in ipairs(zones) do
+			local intel = self.redPicture.zoneIntel[zone.name]
+			local before = seenBefore[zone.name]
+			if zone.ref and intel and type(intel.lastSeen) == 'number' and (not before or intel.lastSeen > before) then
+				local readiness = self:_operationTargetReadinessTruth(zone.ref, true)
+				if type(readiness) == 'number' then
+					RedPicture.setZoneReadiness(self.redPicture, zone.name, readiness, now)
+				end
+			end
+		end
 	end
 
 	-- Debug only (debugMarkers): shows the RED picture to everyone on the F10 map.
@@ -94793,6 +94820,32 @@ do
 		cached = { rows = rows, generation = generation, expireAt = now + 30 }
 		self.redPictureSeadCatalog = cached
 		return cached
+	end
+
+	-- detectedStrength gate (S7): RED Director, PvE, enabled + detectedStrength, picture exists. Strict boolean.
+	function Director:_redPictureDetectsStrength()
+		return RedPicture.isEnabled('detectedStrength') and self.redPicture ~= nil and self:_redPictureActive() or false
+	end
+
+	-- C4 (S7): for a BLUE target zone with the gate on, the readiness ratio (1st value) is RedPicture.blendReadiness
+	-- (conf * observed + (1 - conf) * prior). builtCount / upgradeTotal (2nd/3rd values) and a nil readiness (zone
+	-- without upgrade slots) stay as the original. Otherwise: exactly Director:_operationTargetReadinessTruth.
+	function Director:_operationTargetReadiness(targetZone, ratioOnly)
+		if not (targetZone and targetZone.side == coalition.side.BLUE and self:_redPictureDetectsStrength()) then
+			return self:_operationTargetReadinessTruth(targetZone, ratioOnly)
+		end
+		local readiness, builtCount, upgradeTotal = self:_operationTargetReadinessTruth(targetZone, ratioOnly)
+		if readiness == nil then return readiness, builtCount, upgradeTotal end
+		return RedPicture.blendReadiness(self.redPicture, targetZone.zone, timer.getAbsTime()), builtCount, upgradeTotal
+	end
+
+	-- _operationStrengthResult: the remaining strength is compared with the (gated) initial readiness, so with
+	-- the gate on a BLUE target uses the same picture value; otherwise the given ground-truth ratio, unchanged.
+	function Director:_redPictureStrengthRatio(targetZone, ratio)
+		if targetZone and targetZone.side == coalition.side.BLUE and self:_redPictureDetectsStrength() then
+			return RedPicture.blendReadiness(self.redPicture, targetZone.zone, timer.getAbsTime())
+		end
+		return ratio
 	end
 	-- RED_PICTURE_DIRECTOR_END
 
