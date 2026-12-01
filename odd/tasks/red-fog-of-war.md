@@ -18,7 +18,7 @@ Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fo
 | T0 | — | git baseline (`git init`, user-chosen) | inline | upstream f5488a9 (main = leka1986/Lekas-Foothold 2.6.7) |
 | T1 | S2-S4 | Slice 1: `RedFogOfWar` config, `RedPicture` pure core, persistence block, LuaJIT tests | inline | 28a5b6d (native assess: medium, review not due) |
 | T2 | S1-S2 | Slice 2: sensor ingest, consolidate hook, F10 debug markers (`debugMarkers`) | inline | 2971b0a (native assess: medium, review not due) |
-| T3 | S1-S2 | Slice 3: C1/C5 + RedReactive swaps (`detectedPlayers`) | | |
+| T3 | S1-S2, S5 | Slice 3: C1/C5 + RedReactive swaps (`detectedPlayers`) | worker + independent verify | ad7291c, 9cca102 (assess high via escalate item 3; verify S2/S5 met; native review declined by user for this candidate) |
 | T4 | S1-S2 | Slice 4a: C2/C3 swaps (`detectedSams`) | | |
 | T5 | S1-S2 | Slice 4b: C4 swap + direct `.built`/`.upgrades` reads (`detectedStrength`) | | |
 | T6 | S1-S2 | Slice 5: position blur (`blurAienShooter`, `blurKillEvidence`) | | |
