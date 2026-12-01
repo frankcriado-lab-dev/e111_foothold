@@ -529,5 +529,36 @@ test('C1: RED reads detected players; BLUE reads its own ground-truth scores', f
 	assert(blue:_redPicturePressureDirector() == blue)
 end)
 
+-- S2/S5: C1 cache rule is gated on the picture flag (source-pinned; the function is outside the test markers).
+test('S2/S5: C1 cache hit requires matching picture flag and stores nil when off', function()
+	local src = readFile(zcPath)
+	assert(src:find('local usePicture = not ownGuidance and self:_redPictureFrontlineUsesPicture()', 1, true))
+	assert(src:find('and (cached.redPicture == true) == usePicture', 1, true))
+	assert(src:find('redPicture = usePicture or nil,', 1, true))
+	assert(src:find('self:_redPictureFrontlinePlayers(friendlySide, now, usePicture).rows', 1, true))
+end)
+
+-- S2: gate helpers return strict booleans (no nil leaking into the cache comparison).
+test('S2: gate helpers return strict booleans in every case', function()
+	for _, c in ipairs({ { cfg = nil }, { cfg = { enabled = true } },
+		{ cfg = { enabled = true, detectedPlayers = true }, pvp = true },
+		{ cfg = { enabled = true, detectedPlayers = true }, pic = true } }) do
+		local red, blue = c1World(c.cfg, c.pvp, c.pic)
+		for _, d in ipairs({ red, blue }) do
+			assert(type(d:_redPictureDetectsPlayers()) == 'boolean')
+			assert(type(d:_redPictureFrontlineUsesPicture()) == 'boolean')
+		end
+	end
+end)
+
+-- S5: the threshold boundary is inclusive.
+test('S5: a player track exactly at playerKnownThreshold is kept', function()
+	local RP = freshCore({ enabled = true, detectedPlayers = true, playerKnownThreshold = 0.5 })
+	local pic = RP.new()
+	RP.observe(pic, { id = 1, category = 'air', isPlayer = true, unitCategory = 0, pos = { x = 0, z = 0 }, object = {} }, 0)
+	assert(#RP.playerSnapshot(pic, 2, 120).rows == 1) -- conf = 0.5 exactly (air half-life 120)
+	assert(#RP.playerSnapshot(pic, 2, 121).rows == 0)
+end)
+
 print(string.format('%d passed, %d failed', passed, failed))
 os.exit(failed == 0 and 0 or 1)
