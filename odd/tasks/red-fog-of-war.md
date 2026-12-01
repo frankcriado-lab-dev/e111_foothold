@@ -28,7 +28,7 @@ Design: `odd/design/red-fog-of-war.md` (slices in §10). Branch: `feature/red-fo
 | T4 | S1-S2, S6 | Slice 4a: C2/C3 swaps (`detectedSams`) | worker + independent verify | 94da6a8 (44 tests) |
 | T5 | S1-S2, S7 | Slice 4b: C4 swap + direct `.built`/`.upgrades` reads (`detectedStrength`) | worker + independent verify | d1e3bd3 (48 tests) |
 | T6 | S1-S2, S8 | Slice 5: position blur (`blurAienShooter`, `blurKillEvidence`) | worker + independent verify | 79ab721 (55 tests) |
-| T7 | S1-S2 | Slice 6 (phase B): external export/import | | |
+| T7 | S1-S2, S9 | Slice 6 (phase B): external export/import | worker + independent verify + parent fix (B1) | df11059 (67 tests) |
 | T8 | S2, S10 | Config Manager `@gui` annotations for `RedFogOfWar` | | |
 | T9 | S11 | Tester checklist document | | |
 
