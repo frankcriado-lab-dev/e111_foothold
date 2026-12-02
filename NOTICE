@@ -1,0 +1,48 @@
+NOTICE
+======
+
+This repository is a modified version of Lekas Foothold.
+
+  Original work: Lekas Foothold by leka1986 and contributors
+  Source:        https://github.com/leka1986/Lekas-Foothold
+  Based on:      upstream commit f5488a9 (Foothold 6.5.6 / Config Manager 2.6.7)
+  License:       GNU General Public License v3.0 (see LICENSE)
+
+All original copyright notices, credits and third-party notices are kept
+(see README.md and THIRD_PARTY_NOTICES.md).
+
+
+Modifications
+-------------
+
+Modified by: fcriado (GitHub organization: frankcriado-lab-dev)
+Period:      November-December 2026
+Branch:      feature/red-fog-of-war
+
+"RED Fog of War" (RedPicture): an optional layer that makes the RED Director
+decide on what its sensors detected and still remember, instead of perfect
+knowledge of BLUE players, SAM sites and zone strength.
+
+Every feature has its own switch in the RedFogOfWar config table and every
+switch is off by default. With RedFogOfWar.enabled = false (the default), the
+mission behaves exactly as the original.
+
+Changed or added files:
+
+  Common Scripts/zoneCommanderv2.lua     RedPicture core, sensor ingest, debug
+                                         markers, detected players / SAMs /
+                                         strength, kill-evidence blur, optional
+                                         export and sandboxed tuning import
+  Common Scripts/AIEN.lua                one guarded call for the optional AIEN
+                                         shooter-position blur
+  Common Scripts/Foothold Config.lua     RedFogOfWar table (all switches off)
+  Common Scripts/Foothold Config WW2.lua and Config Manager @gui labels
+  tests/red_picture_test.lua             offline tests (LuaJIT / Lua 5.1)
+  tools/build-test-miz.ps1               builds test copies of the missions
+  docs/red-fog-of-war.md                 server owner and tester guide
+  odd/                                   design and task records
+  README.md                              link to the guide
+  .gitignore                             ignores build/ output
+
+These modifications are distributed under the same GNU General Public License
+v3.0 as the original work, without any warranty.
